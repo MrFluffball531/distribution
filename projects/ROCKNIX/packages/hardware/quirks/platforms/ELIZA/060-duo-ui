@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# Dual-screen UI: tell the bottom list which system is highlighted on top.
+mkdir -p /run/duo-ui
+D=/var/run/emulationstation/scripts/system-selected
+mkdir -p ${D}
+cat > ${D}/duo-ui <<'EOT'
+#!/bin/sh
+printf '%s\n' "$1" > /run/duo-ui/system.tmp
+mv -f /run/duo-ui/system.tmp /run/duo-ui/system
+EOT
+chmod 0755 ${D}/duo-ui
