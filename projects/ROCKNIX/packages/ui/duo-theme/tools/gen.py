@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generates the Duo theme's per-system art and the shared palette.
+"""Generates the Duo drawer's per-system pictures and colours.
 
-Every system gets its own colour pair. The same pair colours the top
-screen (ES theme backgrounds) and the bottom screen (duo-shelf), so
-both screens always match.
+Each system gets a colour pair, a backdrop (night scene + its picture)
+and an icon for the drawer on the bottom screen.
 
-    python3 tools/gen.py            # writes into es-theme-duo/ and duo-shelf/
+    python3 tools/gen.py            # writes duo-shelf/art, palette.json
+                                    # and art.tar.gz (unpacked at build)
 
 To add a system: add a line to SYSTEMS and run it again.
 """
@@ -13,17 +13,17 @@ import json
 import os
 import sys
 import zlib
-import colorsys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import art  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-THEME = os.path.join(ROOT, "es-theme-duo")
 SHELF = os.path.join(ROOT, "duo-shelf")
-FONT = os.path.join(THEME, "fonts", "Inter-Bold.otf")
+ART = os.path.join(SHELF, "art")
+FONT = os.path.join(SHELF, "fonts", "Inter-Bold.otf")
 
 # es system name: (carousel label, top colour, bottom colour)
 SYSTEMS = {
@@ -130,37 +130,13 @@ SYSTEMS = {
 }
 DEFAULT = ("", "#3c4a8a", "#0b1026")
 
-# Full system names for the carousel (the short label stays for the
-# bottom screen's header pill).
-FULL = {
-    "nes": "Nintendo Entertainment System", "famicom": "Famicom",
-    "fds": "Famicom Disk System", "snes": "Super Nintendo",
-    "sfc": "Super Famicom", "n64": "Nintendo 64", "gb": "Game Boy",
-    "gbc": "Game Boy Color", "gba": "Game Boy Advance",
-    "nds": "Nintendo DS", "3ds": "Nintendo 3DS",
-    "virtualboy": "Virtual Boy", "gamecube": "GameCube", "gc": "GameCube",
-    "wii": "Wii", "wiiu": "Wii U", "switch": "Nintendo Switch",
-    "pokemini": "Pokémon Mini", "mastersystem": "Master System",
-    "megadrive": "Mega Drive", "genesis": "Genesis", "segacd": "Sega CD",
-    "sega32x": "Sega 32X", "saturn": "Sega Saturn",
-    "dreamcast": "Dreamcast", "gamegear": "Game Gear",
-    "sg-1000": "SG-1000", "psx": "PlayStation", "ps2": "PlayStation 2",
-    "ps3": "PlayStation 3", "psp": "PlayStation Portable",
-    "psvita": "PlayStation Vita", "pcengine": "PC Engine",
-    "tg16": "TurboGrafx-16", "pcenginecd": "PC Engine CD",
-    "supergrafx": "SuperGrafx", "neogeo": "Neo Geo",
-    "neogeocd": "Neo Geo CD", "ngp": "Neo Geo Pocket",
-    "ngpc": "Neo Geo Pocket Color", "wonderswan": "WonderSwan",
-    "wonderswancolor": "WonderSwan Color", "jaguar": "Atari Jaguar",
-    "lynx": "Atari Lynx", "c64": "Commodore 64", "amiga": "Amiga",
-    "amigacd32": "Amiga CD32", "zxspectrum": "ZX Spectrum",
-    "amstradcpc": "Amstrad CPC", "colecovision": "ColecoVision",
-    "intellivision": "Intellivision", "odyssey2": "Odyssey²",
-}
+
+def rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 # Your own art, used instead of the generated pictures when present:
-#   custom/logo/<system>.png   carousel logo (transparent PNG)
-#   custom/hero/<system>.png   picture on the backgrounds and icons
+#   custom/hero/<system>.png   picture on the drawer's backdrop and icon
 CUSTOM = os.path.join(ROOT, "custom")
 
 
@@ -182,79 +158,6 @@ def picture(name, top):
                                   (1000 - src.height) // 2))
         return out
     return art.illustration(name, top)
-
-
-def carousel_logo(name, label):
-    p = custom("logo", name)
-    if p:
-        src = Image.open(p).convert("RGBA")
-        k = min(LOGO_W * 0.94 / src.width, LOGO_H * 0.9 / src.height)
-        src = src.resize((max(1, int(src.width * k)),
-                          max(1, int(src.height * k))), Image.LANCZOS)
-        out = Image.new("RGBA", (LOGO_W, LOGO_H), (0, 0, 0, 0))
-        out.alpha_composite(src, ((LOGO_W - src.width) // 2,
-                                  (LOGO_H - src.height) // 2))
-        return out
-    return logo(FULL.get(name, label).upper())
-
-
-def rgb(h):
-    h = h.lstrip("#")
-    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-
-
-def lighten(c, k):
-    return tuple(int(v + (255 - v) * k) for v in c)
-
-
-def hue_pair(name):
-    """Same fallback as duo-shelf: a colour from the name's hash."""
-    hue = (zlib.crc32(name.encode()) % 360) / 360.0
-    a = colorsys.hsv_to_rgb(hue, 0.65, 0.78)
-    b = colorsys.hsv_to_rgb(hue, 0.75, 0.18)
-    return (tuple(int(v * 255) for v in a), tuple(int(v * 255) for v in b))
-
-
-# ------------------------------------------------------------- art
-
-
-BG_W, BG_H = 960, 540
-
-
-def background(name, top, bot):
-    """Gradient, glow, night scene and the system's illustration."""
-    col = Image.new("RGB", (1, BG_H))
-    px = col.load()
-    for y in range(BG_H):
-        f = y / (BG_H - 1)
-        f = f * f * (3 - 2 * f)
-        px[0, y] = tuple(int(top[i] + (bot[i] - top[i]) * f)
-                         for i in range(3))
-    img = col.resize((BG_W, BG_H), Image.NEAREST)
-    glow = Image.new("L", (BG_W, BG_H), 0)
-    d = ImageDraw.Draw(glow)
-    r = int(BG_H * 0.42)
-    cx, cy = int(BG_W * 0.5), int(BG_H * 0.48)
-    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=70)
-    glow = glow.filter(ImageFilter.GaussianBlur(BG_H * 0.12))
-    img = Image.composite(Image.new("RGB", img.size, lighten(top, 0.55)),
-                          img, glow).convert("RGBA")
-    if name is not None:
-        img.alpha_composite(art.scene((BG_W, BG_H), top, bot,
-                                      zlib.crc32(name.encode())))
-        pic = picture(name, top)
-        s = BG_H * 0.36
-        art.place(img, pic, (BG_W * 0.82 - s / 2, BG_H * 0.75 - s / 2, s, s),
-                  angle=-8, alpha=0.95)
-    else:
-        img.alpha_composite(art.scene((BG_W, BG_H), top, bot, 7))
-    img = img.convert("RGB")
-    vig = Image.new("L", (BG_W, BG_H), 0)
-    ImageDraw.Draw(vig).rectangle((0, 0, BG_W, BG_H), outline=120,
-                                  width=int(BG_H * 0.06))
-    vig = vig.filter(ImageFilter.GaussianBlur(BG_H * 0.08))
-    img = Image.composite(Image.new("RGB", img.size, (0, 0, 0)), img, vig)
-    return img
 
 
 SH_W, SH_H = 800, 600
@@ -292,69 +195,22 @@ def icon(name, top):
     return out
 
 
-LOGO_W, LOGO_H = 800, 272
-
-
-def logo(label):
-    """White bold label, fitted to the box, with a soft shadow."""
-    img = Image.new("RGBA", (LOGO_W, LOGO_H), (0, 0, 0, 0))
-    words = label.split(" ")
-    lines = [label]
-    if len(label) > 11 and len(words) > 1:
-        mid = len(words) // 2 + (len(words) % 2)
-        lines = [" ".join(words[:mid]), " ".join(words[mid:])]
-    size = int(LOGO_H * (0.62 if len(lines) == 1 else 0.40))
-    probe = ImageDraw.Draw(img)
-    while True:
-        font = ImageFont.truetype(FONT, size)
-        widest = max(probe.textlength(s, font=font) for s in lines)
-        if widest <= LOGO_W * 0.94 or size < 24:
-            break
-        size -= 4
-    lh = int(size * 1.05)
-    y0 = (LOGO_H - lh * len(lines)) // 2 - int(size * 0.08)
-    shadow = Image.new("L", img.size, 0)
-    sd = ImageDraw.Draw(shadow)
-    text = Image.new("L", img.size, 0)
-    td = ImageDraw.Draw(text)
-    for k, s in enumerate(lines):
-        w = probe.textlength(s, font=font)
-        x = (LOGO_W - w) / 2
-        y = y0 + k * lh
-        sd.text((x, y + size * 0.05), s, font=font, fill=150)
-        td.text((x, y), s, font=font, fill=255)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(size * 0.07))
-    img.paste((0, 0, 0, 255), (0, 0), shadow)
-    img.paste((255, 255, 255, 255), (0, 0), text)
-    return img
-
-
 def main():
-    bgdir = os.path.join(THEME, "_art", "bg")
-    lgdir = os.path.join(THEME, "_art", "logo")
-    os.makedirs(bgdir, exist_ok=True)
-    os.makedirs(lgdir, exist_ok=True)
-    shdir = os.path.join(THEME, "_art", "shelf")
-    icdir = os.path.join(THEME, "_art", "icon")
+    shdir = os.path.join(ART, "shelf")
+    icdir = os.path.join(ART, "icon")
     os.makedirs(shdir, exist_ok=True)
     os.makedirs(icdir, exist_ok=True)
     palette = {}
     for name, (label, top, bot) in SYSTEMS.items():
         t, b = rgb(top), rgb(bot)
         palette[name] = {"label": label, "top": top, "bottom": bot}
-        background(name, t, b).save(os.path.join(bgdir, name + ".jpg"), quality=92, subsampling=0)
-        carousel_logo(name, label).save(os.path.join(lgdir, name + ".png"))
         shelf_backdrop(name, t, b).save(os.path.join(shdir, name + ".jpg"),
                                         quality=90)
         icon(name, t).save(os.path.join(icdir, name + ".png"))
         sys.stdout.write(".")
         sys.stdout.flush()
-    background(None, rgb(DEFAULT[1]), rgb(DEFAULT[2])).save(
-        os.path.join(bgdir, "_default.jpg"), quality=92, subsampling=0)
     shelf_backdrop(None, rgb(DEFAULT[1]), rgb(DEFAULT[2])).save(
         os.path.join(shdir, "_default.jpg"), quality=90)
-    Image.new("RGBA", (8, 8), (255, 255, 255, 255)).save(
-        os.path.join(THEME, "_art", "white.png"))
     palette["_default"] = {"label": "", "top": DEFAULT[1],
                            "bottom": DEFAULT[2]}
     with open(os.path.join(SHELF, "palette.json"), "w") as f:
@@ -362,7 +218,7 @@ def main():
     # pack the pictures for the build (package.mk unpacks art.tar.gz)
     import tarfile
     with tarfile.open(os.path.join(ROOT, "art.tar.gz"), "w:gz") as t:
-        t.add(os.path.join(THEME, "_art"), arcname="_art")
+        t.add(ART, arcname="art")
     print("\n%d systems, art.tar.gz written" % len(SYSTEMS))
 
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""duo-shelf: the bottom-screen game shelf of the Duo theme.
+"""duo-shelf: the bottom-screen game drawer of the Retroid Pocket Duo.
 
 Retroid Pocket Duo (ELIZA). EmulationStation runs on the top screen
-with the Duo theme and only shows systems and tools. This program
+with any theme and only slides between systems and tools. This program
 fills the bottom screen with the games of whichever system is
 highlighted up there, in that system's own colours.
 
@@ -29,12 +29,14 @@ system-selected script) and hides itself while /run/duo-ui/game
 exists. While it runs, /run/duo-ui/active tells the patched ES to
 keep the top screen to sliding and the Start menu; while a menu is
 open there (/run/duo-ui/menu) this screen pauses and leaves the pad
-to the menu.
+to the menu. While ES's screensaver runs (/run/duo-ui/screensaver)
+this screen goes dark, backlight off; a touch or button wakes both.
 
 Environment:
   DUO_API      ES web API, default http://127.0.0.1:1234
   DUO_RUN      state folder, default /run/duo-ui
-  DUO_DISPLAY  SDL display index of the bottom screen (default: 4:3 one)
+  DUO_DISPLAY  SDL display index of the bottom screen, or part of its
+               name (default: the smaller of the two screens)
   DUO_PAD      evdev node of the gamepad (default: name has "Gamepad")
   DUO_OK       evdev key code that starts a game (default 0x130)
   DUO_OPTIONS  evdev key code that opens a game's options (default
@@ -44,11 +46,13 @@ Environment:
   DUO_STICK    evdev axis of the scroll stick (default 4, ABS_RY)
   DUO_PALETTE  colour file, default next to this program or
                /usr/share/duo-shelf/palette.json
-  DUO_FONTS    folder with Inter-*.otf, default the theme's fonts
-  DUO_ART      the theme's _art folder (shelf backdrops and icons)
+  DUO_FONTS    folder with Inter-*.otf, default /usr/share/duo-shelf/fonts
+  DUO_ART      folder with the backdrops and icons, default
+               /usr/share/duo-shelf/art
+  DUO_LOOK     "theme" (default): follow the active ES theme where it
+               offers artwork, logos, colours and fonts; "own": always
+               use the drawer's own look
   DUO_DEBUG    print pad events
-  DUO_COLLAGE  folder for the top-screen cover collages,
-               default /storage/.cache/duo-shelf/top ("" turns them off)
   DUO_SHOT     save the screen to this .bmp after a few seconds, then go on
 """
 import atexit
@@ -73,6 +77,7 @@ SYSTEM_FILE = RUN + "/system"
 ACTIVE_FILE = RUN + "/active"
 GAME_FILE = RUN + "/game"
 MENU_FILE = RUN + "/menu"
+SAVER_FILE = RUN + "/screensaver"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEBUG = bool(os.environ.get("DUO_DEBUG"))
 WEB = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -127,6 +132,10 @@ sdl_hint = bind(SDL, "SDL_SetHint", c_int, c_str, c_str)
 sdl_error = bind(SDL, "SDL_GetError", c_str)
 num_displays = bind(SDL, "SDL_GetNumVideoDisplays", c_int)
 display_bounds = bind(SDL, "SDL_GetDisplayBounds", c_int, c_int, p_rect)
+display_name = bind(SDL, "SDL_GetDisplayName", c_str, c_int)
+window_display = bind(SDL, "SDL_GetWindowDisplayIndex", c_int, c_ptr)
+set_fullscreen = bind(SDL, "SDL_SetWindowFullscreen", c_int, c_ptr, c_u32)
+set_window_pos = bind(SDL, "SDL_SetWindowPosition", None, c_ptr, c_int, c_int)
 create_window = bind(SDL, "SDL_CreateWindow", c_ptr,
                      c_str, c_int, c_int, c_int, c_int, c_u32)
 show_window = bind(SDL, "SDL_ShowWindow", None, c_ptr)
@@ -160,18 +169,15 @@ rw_file = bind(SDL, "SDL_RWFromFile", c_ptr, c_str, c_str)
 read_pixels = bind(SDL, "SDL_RenderReadPixels", c_int,
                    c_ptr, p_rect, c_u32, c_ptr, c_int)
 save_bmp = bind(SDL, "SDL_SaveBMP_RW", c_int, c_ptr, c_ptr, c_int)
-surf_alpha = bind(SDL, "SDL_SetSurfaceAlphaMod", c_int, c_ptr, c_u8)
-surf_blend = bind(SDL, "SDL_SetSurfaceBlendMode", c_int, c_ptr, c_int)
-surf_fill = bind(SDL, "SDL_FillRect", c_int, c_ptr, p_rect, c_u32)
-surf_convert = bind(SDL, "SDL_ConvertSurfaceFormat", c_ptr, c_ptr, c_u32, c_u32)
 load_bmp = bind(SDL, "SDL_LoadBMP_RW", c_ptr, c_ptr, c_int)
 if IMG is not None:
     img_load = bind(IMG, "IMG_Load_RW", c_ptr, c_ptr, c_int)
     img_load_file = bind(IMG, "IMG_Load", c_ptr, c_str)
-    try:
-        img_save_jpg = bind(IMG, "IMG_SaveJPG", c_int, c_ptr, c_str, c_int)
-    except AttributeError:  # SDL2_image older than 2.0.2
-        img_save_jpg = None
+    try:  # SDL2_image 2.6+: render SVGs at the size we need
+        img_load_svg = bind(IMG, "IMG_LoadSizedSVG_RW", c_ptr,
+                            c_ptr, c_int, c_int)
+    except AttributeError:
+        img_load_svg = None
 if TTF is not None:
     ttf_init = bind(TTF, "TTF_Init", c_int)
     ttf_open = bind(TTF, "TTF_OpenFont", c_ptr, c_str, c_int)
@@ -240,7 +246,7 @@ def mix(a, b, f):
 
 
 class Palette:
-    """System colours shared with the top-screen theme."""
+    """System colours (palette.json, made by tools/gen.py)."""
 
     def __init__(self):
         self.table = {}
@@ -277,8 +283,8 @@ class Palette:
 
 def font_dir():
     for d in (os.environ.get("DUO_FONTS", ""),
-              "/usr/share/themes/es-theme-duo/fonts",
-              os.path.join(HERE, "..", "es-theme-duo", "fonts")):
+              "/usr/share/duo-shelf/fonts",
+              os.path.join(HERE, "fonts")):
         if d and os.path.exists(os.path.join(d, "Inter-Medium.otf")):
             return d
     return None
@@ -303,6 +309,7 @@ class Text:
         self.files = {}
         self.fonts = {}
         self.cache = {}
+        self.own = {}
         if TTF is None or ttf_init() != 0:
             return
         d = font_dir()
@@ -310,6 +317,24 @@ class Text:
         for w in self.WEIGHTS:
             p = os.path.join(d, "Inter-%s.otf" % w) if d else None
             self.files[w] = p if p and os.path.exists(p) else spare
+
+        self.own = dict(self.files)
+
+    def use(self, regular=None, bold=None):
+        """Theme fonts (or None for the drawer's own Inter)."""
+        if not self.own:  # no SDL2_ttf: nothing to switch
+            return
+        files = dict(self.own)
+        if regular:
+            files.update(Regular=regular, Medium=regular)
+            files.update(SemiBold=bold or regular, Bold=bold or regular)
+        if files == self.files:
+            return
+        self.files = files
+        for t, _, _ in self.cache.values():
+            tex_free(t)
+        self.cache.clear()
+        self.fonts.clear()
 
     @property
     def ok(self):
@@ -421,6 +446,28 @@ def fetch_games(system):
 def fetch_system_names():
     return {s.get("name", ""): s.get("fullname") or s.get("name", "")
             for s in api_json("/systems")}
+
+
+def es_awake():
+    """Tells ES the user is active (duo-ui-game-options.patch)."""
+    try:
+        req = urllib.request.Request(API + "/duo/awake", data=b"",
+                                     method="POST")
+        WEB.open(req, timeout=3).read()
+    except Exception:
+        pass
+
+
+def second_screen(state):
+    """ROCKNIX's own backlight switch for the second screen."""
+    import subprocess
+    try:
+        subprocess.run(["/bin/sh", "-c",
+                        ". /etc/profile; second_screen_power " + state],
+                       timeout=10, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 def launch(path):
@@ -567,15 +614,15 @@ class Covers:
 
 def art_dir():
     for d in (os.environ.get("DUO_ART", ""),
-              "/usr/share/themes/es-theme-duo/_art",
-              os.path.join(HERE, "..", "es-theme-duo", "_art")):
+              "/usr/share/duo-shelf/art",
+              os.path.join(HERE, "art")):
         if d and os.path.isdir(os.path.join(d, "shelf")):
             return d
     return None
 
 
 class Pictures:
-    """Per-system backdrop and icon from the theme (needs SDL2_image)."""
+    """Per-system backdrop and icon (needs SDL2_image)."""
 
     def __init__(self, ren):
         self.ren = ren
@@ -593,6 +640,27 @@ class Pictures:
         t = tex_from_surface(self.ren, surf)
         surf_free(surf)
         return (t, w, h) if t else None
+
+    def file(self, path, w, h):
+        """Any image file, SVGs rendered at w x h; cached."""
+        if IMG is None or not path:
+            return None
+        key = ("file", path, w, h)
+        if key not in self.cache:
+            e = None
+            if path.lower().endswith(".svg") and img_load_svg is not None:
+                rw = rw_file(path.encode(), b"rb")
+                surf = img_load_svg(rw, w, h) if rw else None
+                if surf:
+                    s = Surface.from_address(surf)
+                    sw, sh = s.w, s.h
+                    t = tex_from_surface(self.ren, surf)
+                    surf_free(surf)
+                    e = (t, sw, sh) if t else None
+            else:
+                e = self._load(path)
+            self.cache[key] = e
+        return self.cache[key]
 
     def get(self, kind, system):
         if not self.dir:
@@ -612,133 +680,139 @@ class Pictures:
         return self.cache[key]
 
 
-# ============================================================ collages
+# ========================================================= theme look
 
 
-COLLAGE = os.environ.get("DUO_COLLAGE", "/storage/.cache/duo-shelf/top")
-COL_W, COL_H = 1280, 720
+def argb(hexstr):
+    """'RRGGBBAA' -> ((r, g, b), a) or None."""
+    try:
+        v = int(hexstr, 16)
+    except (TypeError, ValueError):
+        return None
+    return ((v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255), v & 255
 
 
-class Collages:
-    """Builds the top screen's per-system backgrounds from your covers.
+class Look:
+    """What the active theme offers for one system."""
 
-    For each system: a brick wall of its games' covers, with the
-    theme's own background laid over it half see-through. Saved as
-    COLLAGE/<system>.jpg, which the theme shows instead of the plain
-    background (EmulationStation picks new ones up when it restarts).
-    Works slowly in the background and pauses while a game runs.
+    def __init__(self):
+        self.theme = ""
+        self.accent = None      # (r, g, b)
+        self.art = ""           # big picture: the drawer's backdrop
+        self.logo = ""          # system logo: the drawer's header
+        self.font = ""
+        self.title_font = ""
+
+
+def usable(path):
+    return bool(path) and not path.startswith(":") and os.path.isfile(path)
+
+
+class ThemeLook:
+    """Follows the active ES theme (duo-ui-game-options.patch: /duo/theme).
+
+    From the theme's system view it takes the system's artwork (a big
+    picture) as backdrop, its logo for the header, its background
+    colour as accent; from its menu, the fonts. Anything a theme
+    doesn't offer stays the drawer's own.
     """
 
-    ROWS = 3
-    MAX = 30
+    REFRESH = 15
 
-    def __init__(self, shelf):
-        self.shelf = shelf
-        self.ok = bool(COLLAGE) and IMG is not None and img_save_jpg
-        if self.ok:
-            threading.Thread(target=self._run, daemon=True).start()
+    def __init__(self, pics):
+        self.pics = pics
+        self.on = os.environ.get("DUO_LOOK", "theme") != "own"
+        self.lock = threading.Lock()
+        self.data = {}          # system -> (time, json)
+        self.loading = set()
+        self.looks = {}         # (system, theme) -> Look
 
-    def _run(self):
-        time.sleep(20)  # let ES and the shelf settle first
-        while True:
-            try:
-                os.makedirs(COLLAGE, exist_ok=True)
-                for name in sorted(fetch_system_names()):
-                    self._wait_idle()
-                    self._system(name)
-            except Exception as e:  # ES restarting, disk full, ...
-                sys.stderr.write("duo-shelf: collage: %s\n" % e)
-            time.sleep(600)
-
-    def _wait_idle(self):
-        while self.shelf.hidden:
-            time.sleep(5)
-        time.sleep(1)
-
-    def _system(self, name):
-        games = [g for g in fetch_games(name) if g.art]
-        out = os.path.join(COLLAGE, name + ".jpg")
-        stamp = os.path.join(COLLAGE, name + ".stamp")
-        key = "%d:%s" % (len(games), games[0].art if games else "")
-        try:
-            with open(stamp) as f:
-                if f.read() == key and os.path.exists(out):
-                    return
-        except OSError:
-            pass
-        if len(games) < 4:
+    def request(self, system):
+        if not self.on or not system:
             return
-        step = max(1, len(games) // self.MAX)
-        picks = games[::step][:self.MAX]
-        surf = self._build(name, picks)
-        if not surf:
-            return
-        tmp = out + ".tmp"
-        ok = img_save_jpg(surf, tmp.encode(), 85) == 0
-        surf_free(surf)
-        if ok:
-            os.replace(tmp, out)
-            with open(stamp, "w") as f:
-                f.write(key)
+        with self.lock:
+            hit = self.data.get(system)
+            if system in self.loading or (
+                    hit and time.time() - hit[0] < self.REFRESH):
+                return
+            self.loading.add(system)
+        threading.Thread(target=self._fetch, args=(system,),
+                         daemon=True).start()
 
-    def _load_cover(self, url):
+    def _fetch(self, system):
         try:
-            with WEB.open(API + url, timeout=10) as r:
-                raw = r.read(Covers.MAX_BYTES)
+            d = api_json("/duo/theme/" + urllib.parse.quote(system))
         except Exception:
-            return None
-        rw = rw_mem(raw, len(raw))
-        src = img_load(rw, 1) if rw else None
-        if not src:
-            return None
-        conv = surf_convert(src, ARGB8888, 0)
-        surf_free(src)
-        return conv or None
+            d = None   # older ES without the patch: keep our own look
+        with self.lock:
+            self.data[system] = (time.time(), d)
+            self.loading.discard(system)
 
-    def _build(self, name, games):
-        canvas = surf_new(0, COL_W, COL_H, 32, ARGB8888)
-        if not canvas:
+    def get(self, system):
+        """Look for the system, or None for the drawer's own."""
+        if not self.on or not system:
             return None
-        surf_fill(canvas, None, 0xFF0C0E16)
-        ch = COL_H // self.ROWS + 1
-        cw = int(ch * 0.74)
-        k = 0
-        for row in range(self.ROWS):
-            x = -(cw // 2) if row % 2 else 0
-            while x < COL_W:
-                g = games[k % len(games)]
-                k += 1
-                src = self._load_cover(g.art)
-                if src:
-                    s = Surface.from_address(src)
-                    # crop to the cell's shape, then scale into it
-                    want = cw / ch
-                    if s.w / max(s.h, 1) > want:
-                        w = int(s.h * want)
-                        crop = Rect((s.w - w) // 2, 0, w, s.h)
-                    else:
-                        h = int(s.w / want)
-                        crop = Rect(0, (s.h - h) // 2, s.w, h)
-                    blit_scaled(src, ctypes.byref(crop), canvas,
-                                ctypes.byref(Rect(x + 3, row * ch + 3,
-                                                  cw - 6, ch - 6)))
-                    surf_free(src)
-                x += cw
-                time.sleep(0.02)
-        d = art_dir()
-        base = None
-        for p in ((os.path.join(d, "bg", name + ".jpg"),
-                   os.path.join(d, "bg", "_default.jpg")) if d else ()):
-            if os.path.exists(p):
-                base = img_load_file(p.encode())
-                if base:
-                    break
-        if base:
-            surf_blend(base, 1)
-            surf_alpha(base, 180)
-            blit_scaled(base, None, canvas, None)
-            surf_free(base)
-        return canvas
+        with self.lock:
+            hit = self.data.get(system)
+        d = hit[1] if hit else None
+        if not d or d.get("theme", "").startswith("es-theme-duo"):
+            return None
+        key = (system, d.get("theme", ""), len(d.get("images", [])))
+        if key not in self.looks:
+            self.looks[key] = self._resolve(d)
+        return self.looks[key]
+
+    def _resolve(self, d):
+        look = Look()
+        look.theme = d.get("theme", "")
+        menu = d.get("menu") or {}
+        if usable(menu.get("font")):
+            look.font = menu["font"]
+        if usable(menu.get("titleFont")):
+            look.title_font = menu["titleFont"]
+        arts, logos = [], []
+        for img in d.get("images", []):
+            name = img.get("name", "").lower()
+            path = img.get("path", "")
+            col = argb(img.get("color", ""))
+            if not usable(path):
+                # a plain coloured shape, like a background: the accent
+                if col and col[1] > 0x40 and look.accent is None and (
+                        "background" in name or "bg" in name):
+                    look.accent = col[0]
+                continue
+            if "background" in name or "art" in name or "fanart" in name:
+                arts.append(path)
+            elif "logo" in name:
+                logos.append((img.get("extra", False), path))
+        # a theme's own "logo" can be a full picture (Art Book Next): a big
+        # raster image wider than tall, not an SVG wordmark, is artwork
+        for extra, path in list(logos):
+            if not extra and not path.lower().endswith(".svg"):
+                e = self.pics.file(path, 0, 0)
+                if e and e[1] >= 480 and 1.15 < e[1] / max(e[2], 1) < 2.4:
+                    arts.insert(0, path)
+                    logos.remove((extra, path))
+        if arts:
+            look.art = arts[0]
+        if logos:  # extras first: that's what a theme draws on purpose
+            logos.sort(key=lambda x: not x[0])
+            look.logo = logos[0][1]
+        if look.accent is None and menu.get("selector"):
+            col = argb(menu["selector"])
+            if col and col[1] > 0x40 and sum(col[0]) > 90:
+                look.accent = col[0]
+        return look
+
+
+def draw_cover(ren, tex, W, H):
+    """Draws a picture to fill the screen, cropped, centred."""
+    t, w, h = tex
+    k = max(W / w, H / h)
+    cw, ch = int(W / k), int(H / k)
+    render_copy(ren, t, ctypes.byref(Rect((w - cw) // 2, (h - ch) // 2,
+                                          cw, ch)),
+                ctypes.byref(Rect(0, 0, W, H)))
 
 
 # ============================================================ gamepad
@@ -1222,7 +1296,7 @@ class Layout:
         u = H / 100.0
         self.u = u
         self.head = int(13 * u)
-        self.rail = max(int(W * 0.11), int(10 * u))
+        self.rail = max(int(W * 0.065), int(7 * u))     # slim side rail
         self.list_x = int(2.2 * u)
         self.list_w = W - self.rail - self.list_x - int(1.2 * u)
         self.top = self.head + int(1.4 * u)
@@ -1231,16 +1305,17 @@ class Layout:
         self.gap = max(2, int(1.0 * u))
         self.cover = self.row - self.gap - int(2.4 * u)
         self.radius = int(1.6 * u)
-        # rail: up button, track, down button
-        self.btn = int(min(self.rail - 2 * u, 18 * u))
+        # rail: up button, track, down button (slim, pill-shaped)
+        self.btn = int(self.rail - 1.8 * u)             # button width
+        self.btn_h = int(11 * u)                        # button height
         rx = W - self.rail
         self.rail_x = rx
         self.up = Rect(int(rx + (self.rail - self.btn) / 2),
-                       int(self.top), self.btn, self.btn)
-        self.down = Rect(self.up.x, int(H - self.btn - 1.4 * u),
-                         self.btn, self.btn)
-        self.track_y = self.up.y + self.btn + int(2.4 * u)
-        self.track_h = self.down.y - int(2.4 * u) - self.track_y
+                       int(self.top), self.btn, self.btn_h)
+        self.down = Rect(self.up.x, int(H - self.btn_h - 1.4 * u),
+                         self.btn, self.btn_h)
+        self.track_y = self.up.y + self.btn_h + int(2.0 * u)
+        self.track_h = self.down.y - int(2.0 * u) - self.track_y
         self.track_x = int(rx + self.rail / 2)
 
     def row_at(self, y, off, n):
@@ -1251,9 +1326,10 @@ class Layout:
 
     def hit(self, x, y):
         """'up', 'down', 'track', 'list' or None."""
-        if x >= self.rail_x:
+        # the rail is slim, so its touch zone reaches a little past it
+        if x >= self.rail_x - 2.5 * self.u:
             for name, r in (("up", self.up), ("down", self.down)):
-                pad = int(2 * self.u)
+                pad = int(2.5 * self.u)
                 if (r.x - pad <= x < r.x + r.w + pad and
                         r.y - pad <= y < r.y + r.h + pad):
                     return name
@@ -1375,11 +1451,18 @@ def draw_backdrop(ren, L, top, bot):
 
 
 def draw_header(ren, txt, L, top, label, title, sel, n, icon=None,
-                shot=None):
+                shot=None, logo=None):
     u = L.u
     fill(ren, (0, 0, 0, 70), 0, 0, L.W, L.head)
     fill(ren, (255, 255, 255, 40), 0, L.head - 1, L.W, 1)
     x = L.list_x + int(0.6 * u)
+    if logo:  # the theme's own system logo stands for icon, label, title
+        t, lw, lh = logo
+        k = min(L.head * 0.66 / max(lh, 1), L.W * 0.45 / max(lw, 1))
+        dw, dh = int(lw * k), int(lh * k)
+        render_copy(ren, t, None, ctypes.byref(Rect(
+            x, (L.head - dh) // 2, dw, dh)))
+        icon, label, title = None, "", ""
     if icon:
         t, iw, ih = icon
         s = int(L.head * 0.86)
@@ -1493,12 +1576,12 @@ def draw_rail(ren, txt, L, sc, games, sel, pressed, top):
     for name, r in (("up", L.up), ("down", L.down)):
         col = mix(top, WHITE, 0.3) + (255,) if pressed == name \
             else (255, 255, 255, 34)
-        rounded(ren, col, r.x, r.y, r.w, r.h, r.w // 4)
+        rounded(ren, col, r.x, r.y, r.w, r.h, r.w // 2)
         triangle(ren, INK if pressed == name else WHITE,
-                 r.x + r.w // 2, r.y + r.h // 2, int(r.w * 0.42),
+                 r.x + r.w // 2, r.y + r.h // 2, int(r.w * 0.46),
                  name == "up")
     n = len(games) if games else 0
-    tw = max(4, int(0.8 * u))
+    tw = max(3, int(0.45 * u))
     fill(ren, (255, 255, 255, 40), L.track_x - tw // 2, L.track_y,
          tw, L.track_h)
     if not n:
@@ -1511,7 +1594,7 @@ def draw_rail(ren, txt, L, sc, games, sel, pressed, top):
         frac_y = sc.off / (total - L.view)
     th = int(L.track_h * frac_h)
     ty = L.track_y + int((L.track_h - th) * frac_y)
-    knob = int(min(L.rail * 0.62, 9 * u))
+    knob = int(min(L.rail * 0.72, 6.5 * u))
     rounded(ren, WHITE + (230,), L.track_x - tw, ty, tw * 2, th, tw)
     # the letter of the selected game, on a knob that rides the track
     letter = games[min(sel, n - 1)].name[:1].upper()
@@ -1542,13 +1625,38 @@ def draw_message(ren, txt, L, msg, sub="", icon=None):
 # =============================================================== main
 
 
-def bottom_display():
+def displays():
+    """[(index, name, Rect)] of the connected screens."""
+    out = []
     for i in range(num_displays()):
         r = Rect()
-        if display_bounds(i, ctypes.byref(r)) == 0 and r.h:
-            if abs(r.w / r.h - 4 / 3) < 0.2:
+        if display_bounds(i, ctypes.byref(r)) == 0 and r.w and r.h:
+            name = (display_name(i) or b"").decode("utf-8", "replace")
+            out.append((i, name, r))
+    return out
+
+
+def bottom_display():
+    """The bottom screen: DUO_DISPLAY if set, else the smaller screen.
+
+    On the Pocket Duo the top screen is the big 16:9 one; the bottom is
+    the smaller, squarer one (by pixel count, whatever the rotation).
+    """
+    found = displays()
+    for i, name, r in found:
+        sys.stderr.write("duo-shelf: screen %d %r %dx%d at %d,%d\n"
+                         % (i, name, r.w, r.h, r.x, r.y))
+    want = os.environ.get("DUO_DISPLAY", "").strip()
+    if want:
+        if want.isdigit():
+            return int(want)
+        for i, name, r in found:
+            if want.lower() in name.lower():
                 return i
-    return max(num_displays() - 1, 0)
+    if len(found) < 2:
+        return found[0][0] if found else 0
+    return min(found, key=lambda d: (d[2].w * d[2].h,
+                                     abs(d[2].w / d[2].h - 4 / 3)))[0]
 
 
 def read_system():
@@ -1584,15 +1692,31 @@ class Shelf:
 
     def __init__(self):
         os.makedirs(RUN, exist_ok=True)
+        # ROCKNIX's KWin script (dualscreen.js) sends fullscreen windows to
+        # the main screen unless the title says otherwise ("Bottom", ...)
+        if os.environ.get("WAYLAND_DISPLAY"):
+            os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+        os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "duo-shelf")
         sdl_hint(b"SDL_TOUCH_MOUSE_EVENTS", b"0")
         sdl_hint(b"SDL_RENDER_SCALE_QUALITY", b"1")
         if sdl_init(INIT_VIDEO) != 0:
             sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
-        disp = int(os.environ.get("DUO_DISPLAY", bottom_display()))
+        disp = bottom_display()
         pos = WIN_POS_ON | disp
-        self.win = create_window(b"Duo Shelf", pos, pos, 640, 480, WIN_FLAGS)
+        self.win = create_window(b"Duo Shelf Bottom", pos, pos, 640, 480,
+                                 WIN_FLAGS)
         if not self.win:
             sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
+        got = window_display(self.win)
+        if got != disp:  # landed on the wrong screen: move, fullscreen again
+            r = Rect()
+            if display_bounds(disp, ctypes.byref(r)) == 0:
+                set_fullscreen(self.win, 0)
+                set_window_pos(self.win, r.x, r.y)
+                set_fullscreen(self.win, 0x1001)
+            got = window_display(self.win)
+        sys.stderr.write("duo-shelf: bottom screen is display %d, window on "
+                         "%d\n" % (disp, got))
         self.ren = create_renderer(self.win, -1, 0)
         if not self.ren:
             sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
@@ -1600,8 +1724,8 @@ class Shelf:
         blend_mode(self.ren, 1)
         self.txt = Text(self.ren)
         self.pics = Pictures(self.ren)
+        self.look = ThemeLook(self.pics)
         self.kb = Keyboard()
-        self.collages = None
         self.pal = Palette()
         self.lib = Library()
         self.pad = Gamepad()
@@ -1618,13 +1742,15 @@ class Shelf:
         self.hold = 0
         self.hold_t = 0.0
         self.hidden = False
+        self.dark = False
+        self.dark_drawn = False
+        self.last_awake = 0.0
         self.last_poll = 0.0
         self.last_frame = self.born = time.time()
         self.shot_done = False
         with open(ACTIVE_FILE, "w") as f:
             f.write("%d\n" % os.getpid())
         atexit.register(remove_active)
-        self.collages = Collages(self)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     # -------------------------------------------------- helpers
@@ -1674,6 +1800,13 @@ class Shelf:
             return
         x, y = p
         now = time.time()
+        if self.dark:  # first touch only wakes the screens
+            if kind in (EV_FDOWN, EV_MDOWN):
+                threading.Thread(target=es_awake, daemon=True).start()
+            return
+        if now - self.last_awake > 3:  # touches keep the screensaver away
+            self.last_awake = now
+            threading.Thread(target=es_awake, daemon=True).start()
         if self.kb.open:
             self.kb.touch(kind, x, y, L, now)
             return
@@ -1717,7 +1850,7 @@ class Shelf:
 
     def gamepad(self, L, now):
         acts = self.pad.take()
-        if self.hidden:          # a game is running: the pad is its
+        if self.hidden or self.dark:   # in a game, or ES is waking up
             self.hold = 0
             return
         if self.kb.open:
@@ -1776,6 +1909,14 @@ class Shelf:
             self.sc.reset()
         if self.system:
             self.lib.request(self.system)
+            self.look.request(self.system)
+        saver = os.path.exists(SAVER_FILE) and not self.hidden
+        if saver != self.dark:
+            self.dark = saver
+            threading.Thread(target=second_screen,
+                             args=("off" if saver else "on",),
+                             daemon=True).start()
+            self.hold = 0
         running = os.path.exists(GAME_FILE)
         if running != self.hidden:
             (hide_window if running else show_window)(self.win)
@@ -1783,16 +1924,43 @@ class Shelf:
 
     # -------------------------------------------------- frame
 
-    def frame(self, L, now):
-        self.kb.poll()
-        if self.kb.open:
-            top, bot, _ = self.pal.get(self.system)
+    def style(self, L):
+        """(top colour, bottom colour, label, logo) and draws the backdrop."""
+        top, bot, label = self.pal.get(self.system)
+        look = self.look.get(self.system)
+        self.txt.use(look.font if look else None,
+                     look.title_font if look else None)
+        if look and look.accent:
+            top = look.accent
+            bot = mix(look.accent, (0, 0, 0), 0.8)
+        art = self.pics.file(look.art, 0, 0) if look and look.art else None
+        if art:
+            draw_cover(self.ren, art, L.W, L.H)
+            fill(self.ren, (0, 0, 0, 150), 0, 0, L.W, L.H)
+        else:
             back = self.pics.get("shelf", self.system or "_default")
-            if back:
+            if back and not (look and look.accent):
                 render_copy(self.ren, back[0], None,
                             ctypes.byref(Rect(0, 0, L.W, L.H)))
             else:
                 draw_backdrop(self.ren, L, top, bot)
+        logo = None
+        if look and look.logo:
+            logo = self.pics.file(look.logo, 0, int(L.head * 0.66))
+        return top, bot, label, logo
+
+    def frame(self, L, now):
+        if self.dark:
+            if not self.dark_drawn:
+                draw_colour(self.ren, 0, 0, 0, 255)
+                clear(self.ren)
+                present(self.ren)
+                self.dark_drawn = True
+            return
+        self.dark_drawn = False
+        self.kb.poll()
+        if self.kb.open:
+            top, bot, _, _ = self.style(L)
             self.kb.draw(self.ren, self.txt, L, top, now)
             self.screenshot(L, now)
             present(self.ren)
@@ -1811,13 +1979,7 @@ class Shelf:
         if self.flash[0] >= 0 and now - self.flash[1] > 0.6:
             self.flash = (-1, 0.0)
 
-        top, bot, label = self.pal.get(self.system)
-        back = self.pics.get("shelf", self.system or "_default")
-        if back:
-            render_copy(self.ren, back[0], None,
-                        ctypes.byref(Rect(0, 0, L.W, L.H)))
-        else:
-            draw_backdrop(self.ren, L, top, bot)
+        top, bot, label, logo = self.style(L)
         icon = self.pics.get("icon", self.system) if self.system else None
         feature = shot = None
         if games:
@@ -1831,7 +1993,7 @@ class Shelf:
             shot = self.big.get(g.shot) if g.shot else None
         title = self.lib.names.get(self.system, self.system) or "Games"
         draw_header(self.ren, self.txt, L, top, label, title,
-                    min(self.sel, max(n - 1, 0)), n, icon, shot)
+                    min(self.sel, max(n - 1, 0)), n, icon, shot, logo)
         if games:
             draw_feature(self.ren, L, feature)
             draw_rows(self.ren, self.txt, self.covers, L, self.sc, games,

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# Duo dual-screen UI: EmulationStation hooks for the bottom screen.
+# Duo dual-screen UI: EmulationStation hooks for the bottom-screen drawer.
 #   system-selected  tells duo-shelf which system is highlighted on top
 #   game-start/end   duo-shelf hides (and leaves the pad alone) in games
 
@@ -25,13 +25,16 @@ chmod 0755 ${S}/system-selected/duo-ui ${S}/game-start/duo-ui \
            ${S}/game-end/duo-ui
 rm -f /run/duo-ui/game
 
-# Make the Duo theme the default once (later choices in ES are kept).
-CFG=/storage/.config/emulationstation/es_settings.cfg
-MARK=/storage/.config/emulationstation/.duo-theme-default
-if [ ! -e "${MARK}" ] && [ -d /usr/share/themes/es-theme-duo ]; then
-  mkdir -p "$(dirname ${CFG})"
-  [ -s "${CFG}" ] || printf '<?xml version="1.0"?>\n<config>\n</config>\n' > "${CFG}"
-  sed -i '/name="ThemeSet"/d' "${CFG}"
-  sed -i 's#</config>#\t<string name="ThemeSet" value="es-theme-duo" />\n</config>#' "${CFG}"
-  touch "${MARK}"
+# The Duo top-screen theme is gone (the drawer works with any theme):
+# remove what earlier builds left behind, and fall back from it.
+THEMES=/storage/.config/emulationstation/themes
+if [ -L "${THEMES}/es-theme-duo" ] && [ ! -e "${THEMES}/es-theme-duo" ]; then
+  rm -f "${THEMES}/es-theme-duo"
 fi
+CFG=/storage/.config/emulationstation/es_settings.cfg
+if [ ! -e "${THEMES}/es-theme-duo" ] && grep -qs 'name="ThemeSet" value="es-theme-duo"' "${CFG}"; then
+  sed -i '/name="ThemeSet"/d' "${CFG}"
+fi
+rm -f /storage/.config/emulationstation/.duo-theme-default \
+      /storage/.config/emulationstation/.duo-theme-default-2
+rm -rf /storage/.cache/duo-shelf/top

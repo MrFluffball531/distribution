@@ -1,6 +1,5 @@
-Put your own art here; tools/gen.py uses it instead of the generated pictures.
+Put your own pictures here; tools/gen.py uses them instead of the generated ones.
 
-  logo/<system>.png  carousel logo, transparent PNG, wide
-  hero/<system>.png  picture for the top background, bottom backdrop and icon, transparent PNG
+  hero/<system>.png  picture on the drawer backdrop and icon, transparent PNG
 
 <system> is the ES system name (snes, gba, psx, ...). Run python3 tools/gen.py afterwards.

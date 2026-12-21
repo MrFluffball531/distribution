@@ -1,6 +1,6 @@
 diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/GuiTextEditPopupKeyboard.cpp
 --- a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp	2026-12-21 01:10:06.309206360 +0100
-+++ b/es-core/src/guis/GuiTextEditPopupKeyboard.cpp	2026-12-21 01:10:06.310496317 +0100
++++ b/es-core/src/guis/GuiTextEditPopupKeyboard.cpp	2026-12-21 20:30:28.522983449 +0100
 @@ -5,6 +5,53 @@
  #include "LocaleES.h"
  #include "SystemConf.h"
@@ -55,7 +55,7 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/Gui
  #define OSK_WIDTH (Renderer::ScreenSettings::fullScreenMenus() ? Renderer::getScreenWidth() : Renderer::getScreenWidth() * 0.78f)
  #define OSK_HEIGHT (Renderer::ScreenSettings::fullScreenMenus() ? Renderer::getScreenHeight() : Renderer::getScreenHeight() * 0.60f)
  
-@@ -309,6 +356,210 @@
+@@ -309,6 +356,213 @@
  		setPosition((Renderer::getScreenWidth() - mSize.x()) / 2, (Renderer::getScreenHeight() - mSize.y()) / 2);
  		animateTo(Vector2f((Renderer::getScreenWidth() - mSize.x()) / 2, (Renderer::getScreenHeight() - mSize.y()) / 2));
  	}
@@ -105,8 +105,11 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/Gui
 +
 +	float barH = Math::max(theme->Text.font->getHeight() * 2.0f,
 +		Renderer::getScreenHeight() * 0.10f);
-+	setSize(Renderer::getScreenWidth(), barH);
-+	setPosition(0, 0);
++	// a floating bar in the middle of the top screen
++	float barW = Renderer::getScreenWidth() * 0.90f;
++	setSize(barW, barH);
++	setPosition((Renderer::getScreenWidth() - barW) / 2.0f,
++		(Renderer::getScreenHeight() - barH) / 2.0f);
 +
 +	mkdir("/run/duo-ui", 0755);
 +	struct stat st;
@@ -266,7 +269,7 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/Gui
  }
  
  void GuiTextEditPopupKeyboard::onSizeChanged()
-@@ -317,6 +568,12 @@
+@@ -317,6 +571,12 @@
  
  	mBackground.fitTo(mSize, Vector3f::Zero(), Vector2f(-32, -32));
  
@@ -279,7 +282,7 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/Gui
  	mText->setSize(mSize.x() - (2 * OSK_PADDINGX), mText->getSize().y());
  
  	// update grid
-@@ -334,6 +591,23 @@
+@@ -334,6 +594,23 @@
  
  bool GuiTextEditPopupKeyboard::input(InputConfig* config, Input input)
  {
@@ -305,7 +308,7 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.cpp b/es-core/src/guis/Gui
  
 diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.h b/es-core/src/guis/GuiTextEditPopupKeyboard.h
 --- a/es-core/src/guis/GuiTextEditPopupKeyboard.h	2026-12-21 01:10:06.311908473 +0100
-+++ b/es-core/src/guis/GuiTextEditPopupKeyboard.h	2026-12-21 01:10:06.313305441 +0100
++++ b/es-core/src/guis/GuiTextEditPopupKeyboard.h	2026-12-21 20:30:28.524634216 +0100
 @@ -13,8 +13,11 @@
  	GuiTextEditPopupKeyboard(Window* window, const std::string& title, const std::string& initValue,
  		const std::function<void(const std::string&)>& okCallback, bool multiLine, const std::string acceptBtnText = "OK");
@@ -324,7 +327,7 @@ diff -ruN a/es-core/src/guis/GuiTextEditPopupKeyboard.h b/es-core/src/guis/GuiTe
  	bool mShift = false;	
  	bool mAlt = false;
 +
-+	// Retroid Pocket Duo: slim text bar on the top screen, keyboard on
++	// Retroid Pocket Duo: slim text bar in the middle of the top screen, keyboard on
 +	// the bottom screen (duo-shelf), keys arrive through a FIFO.
 +	void duoSetup(const std::string& title);
 +	void duoLayout();

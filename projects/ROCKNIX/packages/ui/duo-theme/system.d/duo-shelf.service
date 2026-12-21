@@ -8,7 +8,7 @@ Type=simple
 Environment=HOME=/storage
 EnvironmentFile=/etc/profile
 ExecStartPre=-/usr/bin/timeout 30 /bin/sh -c "until [ -e /run/rocknix/kwin-ready ]; do sleep 0.1; done"
-ExecStart=/usr/bin/duo-shelf
+ExecStart=/bin/sh -c ". /etc/profile; exec /usr/bin/duo-shelf"
 WorkingDirectory=/storage
 Restart=always
 RestartSec=2
