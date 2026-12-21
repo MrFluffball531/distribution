@@ -465,11 +465,13 @@ def api_json(path):
 
 
 class Game:
-    __slots__ = ("name", "path", "art", "shot", "info")
+    __slots__ = ("name", "path", "art", "shot", "info", "meta")
 
-    def __init__(self, name, path, art, shot, info):
+    def __init__(self, name, path, art, shot, info, meta=None):
         self.name, self.path, self.art, self.info = name, path, art, info
         self.shot = shot
+        self.meta = meta or {}      # genre, year, developer, ... for the
+                                    # info box on the right
 
 
 def open_options(path):
@@ -496,9 +498,12 @@ def fetch_games(system):
             bits[1] = bits[1][:4]
         cover = g.get("thumbnail") or g.get("image") or ""
         shot = g.get("image") or ""
+        meta = {k: str(g[k]).strip() for k in (
+            "desc", "developer", "publisher", "genre", "players", "rating",
+            "releasedate") if g.get(k) not in (None, "")}
         out.append(Game(str(g.get("name") or os.path.basename(g["path"])),
                         g["path"], cover, shot if shot != cover else "",
-                        "  ·  ".join(bits[:2])))
+                        "  ·  ".join(bits[:2]), meta))
     out.sort(key=lambda g: g.name.casefold())
     return out
 
@@ -1134,14 +1139,15 @@ class ThemeLook:
         return look
 
 
-def draw_cover(ren, tex, W, H):
-    """Draws a picture to fill the screen, cropped, centred."""
+def draw_cover(ren, tex, W, H, ox=0):
+    """Draws a picture to fill the screen, cropped, centred; ox shifts it
+    sideways (for the sliding backdrop)."""
     t, w, h = tex
     k = max(W / w, H / h)
     cw, ch = int(W / k), int(H / k)
     render_copy(ren, t, ctypes.byref(Rect((w - cw) // 2, (h - ch) // 2,
                                           cw, ch)),
-                ctypes.byref(Rect(0, 0, W, H)))
+                ctypes.byref(Rect(int(ox), 0, W, H)))
 
 
 # ============================================================ gamepad
@@ -1743,7 +1749,11 @@ class Layout:
         # the list (and its selector) keeps clear of both screen edges
         # and of the rail
         self.list_x = int(4.0 * u)
-        self.list_w = rx - int(3.5 * u) - self.list_x
+        # info box on the right of the list (like Art Book Next's game
+        # list): the selected game's picture, details and description
+        self.panel_w = int((rx - self.list_x) * 0.42)
+        self.panel_x = rx - int(2.0 * u) - self.panel_w
+        self.list_w = self.panel_x - int(2.5 * u) - self.list_x
         self.top = self.head + int(2.0 * u)
         self.view = H - self.top - int(1.0 * u)
         self.row = int(15.5 * u)
@@ -1780,6 +1790,8 @@ class Layout:
                                                  self.track_h + self.u * 3):
                 return "track"
             return None
+        if x >= self.panel_x - 1.0 * self.u:
+            return None              # the info box takes no touches
         return "list" if y >= self.top else None
 
 
@@ -1883,24 +1895,24 @@ WHITE = (255, 255, 255)
 INK = (14, 16, 24)
 
 
-def draw_backdrop(ren, L, top, bot):
+def draw_backdrop(ren, L, top, bot, ox=0):
     bands = 40
     for k in range(bands):
         f = k / (bands - 1)
         f = f * f * (3 - 2 * f)
         y0 = L.H * k // bands
-        fill(ren, mix(mix(top, bot, 0.35), bot, f), 0, y0, L.W,
+        fill(ren, mix(mix(top, bot, 0.35), bot, f), int(ox), y0, L.W,
              L.H * (k + 1) // bands - y0 + 1)
 
 
-def draw_shade(ren, L):
+def draw_shade(ren, L, ox=0):
     """Darker towards the bottom and behind the header, so the list
     reads well on any picture."""
     bands = 24
     for k in range(bands):
         f = k / (bands - 1.0)
         y0 = L.H * k // bands
-        fill(ren, (0, 0, 0, int(70 * f * f)), 0, y0, L.W,
+        fill(ren, (0, 0, 0, int(70 * f * f)), int(ox), y0, L.W,
              L.H * (k + 1) // bands - y0)
 
 
@@ -1968,6 +1980,101 @@ def draw_feature(ren, L, art):
     tex_alpha(t, 255)
 
 
+def wrap(txt, s, weight, px, maxw, lines):
+    """Up to `lines` lines of s that fit maxw; the last ends in an ellipsis
+    when it had to cut."""
+    out, cur = [], ""
+    for word in s.split():
+        test = (cur + " " + word).strip()
+        if txt.width(test, weight, px) <= maxw or not cur:
+            cur = test
+            continue
+        out.append(cur)
+        cur = word
+        if len(out) == lines:
+            break
+    if len(out) < lines and cur:
+        out.append(cur)
+        cur = ""
+    if cur and out:  # text left over: mark the cut
+        last = out[-1]
+        while last and txt.width(last + "…", weight, px) > maxw:
+            last = last[:-1]
+        out[-1] = last.rstrip() + "…"
+    return out
+
+
+def stars(rating):
+    try:
+        r = float(rating)
+    except (TypeError, ValueError):
+        return ""
+    if r > 1:      # some scrapers give 0..5 or 0..10
+        r = r / 5.0 if r <= 5 else r / 10.0
+    full = int(round(max(0.0, min(1.0, r)) * 5))
+    return "★" * full + "☆" * (5 - full)
+
+
+def draw_panel(ren, txt, L, g, pic, top):
+    """The info box on the right: picture, title, details, description."""
+    if g is None:
+        return
+    u = L.u
+    x, w = L.panel_x, L.panel_w
+    y0, h = L.top, L.view
+    rounded(ren, (0, 0, 0, 120), x, y0, w, h, int(2.0 * u))
+    pad = int(2.4 * u)
+    ix, iw = x + pad, w - 2 * pad
+    y = y0 + pad
+    # picture: screenshot (or cover), as big as fits the top half
+    if pic:
+        t, pw, ph = pic
+        k = min(iw / pw, (h * 0.42) / ph)
+        dw, dh = int(pw * k), int(ph * k)
+        render_copy(ren, t, None, ctypes.byref(Rect(
+            ix + (iw - dw) // 2, y, dw, dh)))
+        y += dh + int(2.0 * u)
+    # title
+    tpx = int(4.4 * u)
+    for line in wrap(txt, g.name, "Bold", tpx, iw, 2):
+        txt.draw(line, "Bold", tpx, WHITE, ix, y, iw)
+        y += int(tpx * 1.25)
+    y += int(0.8 * u)
+    # details
+    m = g.meta
+    year = m.get("releasedate", "")[:4]
+    rows = []
+    if m.get("genre") or year:
+        rows.append("  ·  ".join(v for v in (m.get("genre", ""), year) if v))
+    if m.get("developer"):
+        rows.append(m["developer"])
+    if m.get("publisher") and m.get("publisher") != m.get("developer"):
+        rows.append(m["publisher"])
+    if m.get("players"):
+        n = m["players"]
+        rows.append(n + (" player" if n == "1" else " players"))
+    dpx = int(2.9 * u)
+    accent = mix(top, WHITE, 0.55)
+    for r in rows:
+        txt.draw(r, "Medium", dpx, (215, 220, 232), ix, y, iw)
+        y += int(dpx * 1.4)
+    st = stars(m.get("rating"))
+    if st:
+        txt.draw(st, "Medium", dpx, accent, ix, y, iw)
+        y += int(dpx * 1.4)
+    # description, as much as fits
+    desc = " ".join(m.get("desc", "").split())
+    if desc:
+        y += int(1.0 * u)
+        spx = int(2.6 * u)
+        lh = int(spx * 1.35)
+        room = (y0 + h - pad - y) // lh
+        if room > 0:
+            for line in wrap(txt, desc, "Regular", spx, iw, room):
+                txt.draw(line, "Regular", spx, (190, 196, 210), ix, y, iw)
+                y += lh
+
+
 def focus_of(i, L, sel_y):
     """How much row i is the selected one, 0..1. Follows the gliding
     selector, so the glow fades from one game to the next."""
@@ -1992,7 +2099,8 @@ def draw_glow_text(txt, s, weight, px, col, x, y, maxw, light, amount):
 
 def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
     u = L.u
-    clip_rect(ren, ctypes.byref(Rect(0, L.top - int(1.5 * u), L.rail_x,
+    clip_rect(ren, ctypes.byref(Rect(0, L.top - int(1.5 * u),
+                                     L.panel_x - int(1.0 * u),
                                      L.view + int(3 * u))))
     first = max(0, int(sc.off // L.row))
     last = min(len(games) - 1, int((sc.off + L.view) // L.row))
@@ -2014,7 +2122,8 @@ def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
         f = focus_of(i, L, sel_y)
         f = f * f * (3 - 2 * f)                # eased
         boost = f * (breathe + (tap if i == flash[0] else 0.0) * 0.6)
-        # the cover: a little bigger and haloed when selected
+        # the cover: a little bigger and haloed when selected; the cover
+        # itself is drawn clean (no shadow box, no rim, full opacity)
         grow = 1.0 + 0.10 * f
         size = int(L.cover * grow)
         cx = x + int(2.2 * u) - (size - L.cover) // 2
@@ -2035,17 +2144,8 @@ def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
             glow(ren, WHITE, dx, dy, dw, dh, rr, int(halo * 0.35),
                  int(120 * boost))
         if e:
-            rounded(ren, (0, 0, 0, int(70 * (1 - f))), dx + 2, dy + 3,
-                    dw, dh, 4)
-            tex_alpha(t, int(165 + 90 * f))
             render_copy(ren, t, None, ctypes.byref(Rect(dx, dy, dw, dh)))
-            tex_alpha(t, 255)
-            if f > 0.02:  # a thin light rim on the selected cover
-                outline(ren, light + (int(220 * f),), dx - 1, dy - 1,
-                        dw + 2, dh + 2, rr, max(2, int(0.3 * u)))
-        else:
-            rounded(ren, (255, 255, 255, 26 + int(30 * f)), dx, dy, dw, dh,
-                    rr)
+        else:  # no cover: just its first letter, no box
             txt.draw(g.name[:1].upper(), "Bold", int(dw * 0.45),
                      WHITE, dx, dy + int(dh * 0.22), dw,
                      align="center", alpha=int(140 + 100 * f))
@@ -2245,6 +2345,7 @@ class Shelf:
         self.hidden = False
         self.dark = False
         self.dark_drawn = False
+        self.slide = None
         self.last_awake = 0.0
         self.last_poll = 0.0
         self.last_frame = self.born = time.time()
@@ -2446,6 +2547,14 @@ class Shelf:
         self.last_poll = now
         s = read_system()
         if s != self.system:
+            if self.system and s:  # slide the backdrop like the carousel
+                order = list(self.lib.names)
+                d = 1
+                if self.system in order and s in order:
+                    d = order.index(s) - order.index(self.system)
+                    if abs(d) > len(order) / 2:      # wrapped around
+                        d = -d
+                self.slide = (self.system, now, 1 if d >= 0 else -1)
             self.system = s
             self.sel = 0
             self.sel_y = 0.0
@@ -2467,33 +2576,59 @@ class Shelf:
 
     # -------------------------------------------------- frame
 
-    def style(self, L):
-        """(top colour, bottom colour, label, logo) and draws the backdrop."""
-        top, bot, label = self.pal.get(self.system)
-        look = self.look.get(self.system)
-        self.txt.use(look.font if look else None,
-                     look.title_font if look else None)
+    SLIDE = 0.38   # seconds the backdrop takes to slide to a new system
+
+    def colours(self, system):
+        """(top, bottom, label, look) for a system."""
+        top, bot, label = self.pal.get(system)
+        look = self.look.get(system)
         if look and look.accent:
             top = look.accent
             bot = mix(look.accent, (0, 0, 0), 0.8)
-        mirror = self.mirror.get(self.system)
+        return top, bot, label, look
+
+    def draw_back(self, system, L, ox=0):
+        """One system's backdrop, shifted ox pixels sideways."""
+        top, bot, _, look = self.colours(system)
+        mirror = self.mirror.get(system)
         art = None
         if not mirror and look and look.art:
             art = self.pics.file(look.art, 0, 0)
         if mirror:  # the top screen's own picture, soft and darkened
-            draw_cover(self.ren, mirror, L.W, L.H)
-            fill(self.ren, (0, 0, 0, 135), 0, 0, L.W, L.H)
-            draw_shade(self.ren, L)
+            draw_cover(self.ren, mirror, L.W, L.H, ox)
+            fill(self.ren, (0, 0, 0, 135), ox, 0, L.W, L.H)
+            draw_shade(self.ren, L, ox)
         elif art:
-            draw_cover(self.ren, art, L.W, L.H)
-            fill(self.ren, (0, 0, 0, 150), 0, 0, L.W, L.H)
+            draw_cover(self.ren, art, L.W, L.H, ox)
+            fill(self.ren, (0, 0, 0, 150), ox, 0, L.W, L.H)
         else:
-            back = self.pics.get("shelf", self.system or "_default")
+            back = self.pics.get("shelf", system or "_default")
             if back and not (look and look.accent):
                 render_copy(self.ren, back[0], None,
-                            ctypes.byref(Rect(0, 0, L.W, L.H)))
+                            ctypes.byref(Rect(int(ox), 0, L.W, L.H)))
             else:
-                draw_backdrop(self.ren, L, top, bot)
+                draw_backdrop(self.ren, L, top, bot, ox)
+
+    def sliding(self, now):
+        return bool(self.slide) and now - self.slide[1] < self.SLIDE
+
+    def style(self, L):
+        """(top colour, bottom colour, label, logo) and draws the backdrop;
+        while the system changes, the old one slides out and the new one
+        slides in, the way the top screen's carousel moves."""
+        top, bot, label, look = self.colours(self.system)
+        self.txt.use(look.font if look else None,
+                     look.title_font if look else None)
+        now = time.time()
+        if self.sliding(now):
+            old, t0, d = self.slide
+            p = (now - t0) / self.SLIDE
+            p = 1 - (1 - p) ** 3                  # ease out
+            self.draw_back(old, L, -d * p * L.W)
+            self.draw_back(self.system, L, d * (1 - p) * L.W)
+        else:
+            self.slide = None
+            self.draw_back(self.system, L)
         logo = None
         if look and look.logo:
             logo = self.pics.file(look.logo, 0, int(L.head * 0.66))
@@ -2549,10 +2684,10 @@ class Shelf:
             shot = self.big.get(g.shot) if g.shot else None
         title = self.lib.names.get(self.system, self.system) or "Games"
         draw_header(self.ren, self.txt, L, top, label, title,
-                    min(self.sel, max(n - 1, 0)), n, icon, shot, logo)
+                    min(self.sel, max(n - 1, 0)), n, icon, None, logo)
         if games:
-            if not self.mirror.get(self.system):
-                draw_feature(self.ren, L, feature)
+            g = games[min(self.sel, n - 1)]
+            draw_panel(self.ren, self.txt, L, g, shot or feature, top)
             draw_rows(self.ren, self.txt, self.covers, L, self.sc, games,
                       self.sel, self.flash, top, now, self.sel_y)
         elif not self.system:
@@ -2594,6 +2729,7 @@ class Shelf:
         gliding = n and abs(min(self.sel, n - 1) * Layout(*size_of(
             self.ren)).row - self.sel_y) >= 0.5
         return bool(gliding or self.hold or self.pad.stick or
+                    self.sliding(time.time()) or
                     self.sc.moving or
                     self.kb.open or
                     self.flash[0] >= 0 or self.pressed or

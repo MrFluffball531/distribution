@@ -1,0 +1,49 @@
+--- a/es-app/src/guis/GuiMenu.cpp
++++ b/es-app/src/guis/GuiMenu.cpp
+@@ -1985,6 +1985,46 @@
+ 	}
+ 
+ #if defined(ROCKNIX)
++	// Boot splash and loading screen, read by rocknix-splash at the next start
++	{
++		auto splashStyle = std::make_shared<OptionListComponent<std::string>>(mWindow, _("BOOT SCREEN STYLE"), false);
++		std::string selectedSplash = SystemConf::getInstance()->get("rocknix.splash.style");
++		if (selectedSplash.empty())
++			selectedSplash = "retro";
++
++		splashStyle->add(_("16-BIT"), "retro", selectedSplash == "retro");
++		splashStyle->add(_("8-BIT"), "8bit", selectedSplash == "8bit");
++		splashStyle->add(_("SMOOTH"), "smooth", selectedSplash == "smooth");
++		splashStyle->add(_("PLAIN"), "plain", selectedSplash == "plain");
++		splashStyle->add(_("RANDOM"), "random", selectedSplash == "random");
++
++		if (!splashStyle->hasSelection())
++			splashStyle->selectFirstItem();
++
++		s->addWithDescription(_("BOOT SCREEN STYLE"), _("Shown the next time the device starts."), splashStyle);
++		s->addSaveFunc([splashStyle]
++		{
++			if (splashStyle->changed())
++			{
++				SystemConf::getInstance()->set("rocknix.splash.style", splashStyle->getSelected());
++				SystemConf::getInstance()->saveSystemConf();
++			}
++		});
++
++		auto splashSound = std::make_shared<SwitchComponent>(mWindow);
++		bool splashSoundOn = SystemConf::getInstance()->get("rocknix.splash.sound") != "0";
++		splashSound->setState(splashSoundOn);
++		s->addWithDescription(_("BOOT SCREEN MUSIC"), _("Music and sounds while starting. The plain style is always silent."), splashSound);
++		s->addSaveFunc([splashSound, splashSoundOn]
++		{
++			if (splashSound->getState() != splashSoundOn)
++			{
++				SystemConf::getInstance()->set("rocknix.splash.sound", splashSound->getState() ? "1" : "0");
++				SystemConf::getInstance()->saveSystemConf();
++			}
++		});
++	}
++
+ 	// Bottom screen content - only visible when 2+ displays detected
+   if (Utils::Platform::GetEnv("DEVICE_HAS_DUAL_SCREEN") == "true"){
+ 	if (brightnesses.size() >= 2)
