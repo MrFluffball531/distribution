@@ -5,7 +5,7 @@
 # backdrops). The generated pictures live in art.tar.gz (tools/gen.py).
 
 PKG_NAME="duo-theme"
-PKG_VERSION="2.0"
+PKG_VERSION="2.1"
 PKG_LICENSE="GPL"
 PKG_DEPENDS_TARGET="toolchain SDL2 SDL2_image SDL2_ttf Python3"
 PKG_LONGDESC="Bottom-screen game drawer for the Pocket Duo"

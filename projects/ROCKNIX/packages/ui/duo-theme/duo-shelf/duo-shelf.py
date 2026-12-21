@@ -14,6 +14,17 @@ highlighted up there, in that system's own colours.
            L1/R1 page, A starts the selected game, Select opens its
            options (emulator, core, ...) on the top screen,
            right stick scrolls
+  Return   one step back, whatever runs: closes the top screen's menu,
+           popup or text bar; in a game, quits back to the list
+  Home     home, whatever runs: quits a game, closes every menu and
+           goes back to the first system and the top of the list
+           (both act on a tap: held with another button, as a hotkey
+           combo, they do nothing)
+
+Behind the list the drawer shows the top screen's own picture: once
+the carousel rests on a system it takes a screenshot of the top screen
+(kwin-screenshot), softens and darkens it, and keeps it per system.
+Where that isn't possible, it uses the theme's artwork, else its own.
 
 Text boxes (search, Wi-Fi password, ...): with the ES keyboard patch,
 ES shows a slim text bar on the top screen and writes
@@ -38,11 +49,18 @@ Environment:
   DUO_DISPLAY  SDL display index of the bottom screen, or part of its
                name (default: the smaller of the two screens)
   DUO_PAD      evdev node of the gamepad (default: name has "Gamepad")
-  DUO_OK       evdev key code that starts a game (default 0x130)
+  DUO_OK       evdev key code of A, starts a game (default 0x131: the
+               Duo's A is BTN_EAST, as in its ES and SDL mappings)
   DUO_OPTIONS  evdev key code that opens a game's options (default
                0x13a, Select)
   DUO_BACK, DUO_X, DUO_Y  evdev codes of B, X, Y for the keyboard
-               (defaults 0x131, 0x133, 0x134)
+               (defaults 0x130, 0x133, 0x134)
+  DUO_HOME, DUO_RETURN  evdev codes of Home and Return (defaults
+               0x13c BTN_MODE, 0x116 BTN_BACK; InputPlumber's KEY_F1
+               also counts as Return)
+  DUO_MIRROR   "0" turns the top-screen picture off
+  DUO_TOP_OUTPUT  KWin output of the top screen (default: the one that
+               isn't DEVICE_SECOND_SCREEN, e.g. DSI-1)
   DUO_STICK    evdev axis of the scroll stick (default 4, ABS_RY)
   DUO_PALETTE  colour file, default next to this program or
                /usr/share/duo-shelf/palette.json
@@ -61,6 +79,7 @@ import ctypes
 import fcntl
 import glob
 import json
+import math
 import os
 import signal
 import struct
@@ -164,6 +183,13 @@ surf_new = bind(SDL, "SDL_CreateRGBSurfaceWithFormat", c_ptr,
                 c_u32, c_int, c_int, c_int, c_u32)
 blit_scaled = bind(SDL, "SDL_UpperBlitScaled", c_int,
                    c_ptr, p_rect, c_ptr, p_rect)
+try:  # SDL 2.0.16+: smooth downscaling for the soft top-screen picture
+    stretch_linear = bind(SDL, "SDL_SoftStretchLinear", c_int,
+                          c_ptr, p_rect, c_ptr, p_rect)
+except AttributeError:
+    stretch_linear = None
+convert_surface = bind(SDL, "SDL_ConvertSurfaceFormat", c_ptr,
+                       c_ptr, c_u32, c_u32)
 rw_mem = bind(SDL, "SDL_RWFromConstMem", c_ptr, c_str, c_int)
 rw_file = bind(SDL, "SDL_RWFromFile", c_ptr, c_str, c_str)
 read_pixels = bind(SDL, "SDL_RenderReadPixels", c_int,
@@ -223,6 +249,40 @@ def rounded(ren, col, x, y, w, h, r):
         inset = r - int(round((r * r - dy * dy) ** 0.5))
         fill(ren, col, x + inset, y + k, w - 2 * inset, 1)
         fill(ren, col, x + inset, y + h - 1 - k, w - 2 * inset, 1)
+
+
+def _inset(r, k):
+    """How far a rounded corner of radius r is cut in on scanline k."""
+    if k >= r:
+        return 0
+    dy = r - k - 0.5
+    return r - int(round((r * r - dy * dy) ** 0.5))
+
+
+def outline(ren, col, x, y, w, h, r, t):
+    """A rounded ring t pixels thick, from horizontal spans."""
+    x, y, w, h, t = int(x), int(y), int(w), int(h), max(1, int(t))
+    r = int(max(0, min(r, w // 2, h // 2)))
+    ri = max(0, r - t)
+    for k in range(h):
+        kk = min(k, h - 1 - k)
+        a = _inset(r, kk)
+        if kk < t:  # top and bottom edges: the whole span
+            fill(ren, col, x + a, y + k, w - 2 * a, 1)
+            continue
+        b = t + _inset(ri, kk - t)
+        fill(ren, col, x + a, y + k, b - a, 1)
+        fill(ren, col, x + w - b, y + k, b - a, 1)
+
+
+def glow(ren, col, x, y, w, h, r, size, strength):
+    """A soft halo around a rounded box: rings fading outwards."""
+    steps = max(1, int(size))
+    for s in range(steps, 0, -1):
+        a = int(strength * (1.0 - s / (steps + 1.0)) ** 1.6)
+        if a > 0:
+            outline(ren, col + (a,), x - s, y - s, w + 2 * s, h + 2 * s,
+                    r + s, 1)
 
 
 def triangle(ren, col, cx, cy, size, up):
@@ -479,6 +539,116 @@ def launch(path):
         sys.stderr.write("duo-shelf: launch failed: %s\n" % e)
 
 
+def es_post(path, timeout=3):
+    """POSTs to a /duo/... call of ES; the answer, or None."""
+    try:
+        req = urllib.request.Request(API + path, data=b"", method="POST")
+        with WEB.open(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace").strip()
+    except Exception as e:
+        sys.stderr.write("duo-shelf: %s failed: %s\n" % (path, e))
+        return None
+
+
+def _children():
+    """{pid: [child pids]} from /proc."""
+    kids = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % d) as f:
+                stat = f.read()
+        except OSError:
+            continue
+        # the name can hold spaces and brackets: ppid follows the last ')'
+        ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        kids.setdefault(ppid, []).append(int(d))
+    return kids
+
+
+def _pids_named(name):
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % d) as f:
+                if f.read().strip() == name[:15]:
+                    out.append(int(d))
+        except OSError:
+            pass
+    return out
+
+
+def quit_game():
+    """Ends the running game the way ROCKNIX's exit hotkey does.
+
+    Like input_sense's execute_kill: the signal and names runemu.sh put
+    in /tmp/.process-kill-data, else SIGTERM to what runemu.sh (or foot)
+    started; whatever still runs 5 seconds later gets SIGKILL. Never
+    touches EmulationStation, which saves its gamelists on SIGTERM.
+    """
+    try:
+        with open("/tmp/.process-kill-data") as f:
+            spec = f.read().split()
+    except OSError:
+        spec = []
+    if "emulationstation" in spec:
+        return
+    sig = signal.SIGTERM
+    names = []
+    for s in spec:
+        if s.startswith("-"):
+            try:
+                sig = int(s[1:]) if s[1:].isdigit() else getattr(
+                    signal, "SIG" + s[1:].upper().replace("SIG", ""))
+            except AttributeError:
+                pass
+        else:
+            names.append(s)
+    pids = [p for n in names for p in _pids_named(n)]
+    if not pids:
+        sig = signal.SIGTERM
+        kids = _children()
+        roots = _pids_named("runemu.sh") + _pids_named("foot")
+        todo = [c for r in roots for c in kids.get(r, [])]
+        while todo:
+            p = todo.pop()
+            pids.append(p)
+            todo.extend(kids.get(p, []))
+    es = set(_pids_named("emulationstation"))
+    pids = sorted(set(pids) - es - {os.getpid()})
+    if not pids:
+        return
+    sys.stderr.write("duo-shelf: quit game: signal %d to %s\n"
+                     % (sig, pids))
+    born = {p: _start_time(p) for p in pids}
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+    def force():
+        time.sleep(5)
+        for p in pids:  # only the same processes, not a reused pid
+            if born[p] is not None and _start_time(p) == born[p]:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+    threading.Thread(target=force, daemon=True).start()
+
+
+def _start_time(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
 class Library:
     """Game lists per system, fetched off the main thread."""
 
@@ -680,6 +850,165 @@ class Pictures:
         return self.cache[key]
 
 
+# ===================================================== top-screen picture
+
+
+def top_output():
+    """KWin's name for the top screen (the one that isn't the second)."""
+    want = os.environ.get("DUO_TOP_OUTPUT", "").strip()
+    if want:
+        return want
+    second = os.environ.get("DEVICE_SECOND_SCREEN", "DSI-2").strip()
+    if second[-1:].isdigit() and second[-1] != "1":
+        return second[:-1] + "1"
+    return "DSI-1"
+
+
+def soften(ren, surf, width=100):
+    """Texture of a surface shrunk to ~width px wide (drawn back large,
+    that is a soft blur), or None. Frees nothing: the caller owns surf."""
+    s = Surface.from_address(surf)
+    if s.w <= 0 or s.h <= 0:
+        return None
+    src = convert_surface(surf, ARGB8888, 0)
+    if not src:
+        return None
+    try:
+        w, h = s.w, s.h
+        # halve step by step: each step averages, so no sparkle
+        cur = src
+        while w > width * 2:
+            w, h = max(1, w // 2), max(1, h // 2)
+            nxt = surf_new(0, w, h, 32, ARGB8888)
+            if not nxt:
+                break
+            if stretch_linear is not None:
+                stretch_linear(cur, None, nxt, None)
+            else:
+                blit_scaled(cur, None, nxt, None)
+            if cur != src:
+                surf_free(cur)
+            cur = nxt
+        t = tex_from_surface(ren, cur)
+        sw, sh = Surface.from_address(cur).w, Surface.from_address(cur).h
+        if cur != src:
+            surf_free(cur)
+        return (t, sw, sh) if t else None
+    finally:
+        surf_free(src)
+
+
+class TopMirror:
+    """The top screen's own picture, per system, for the drawer's backdrop.
+
+    When the highlighted system has been still for a moment (and no menu,
+    keyboard, screensaver or game is up), a thread takes a screenshot of
+    the top screen with ROCKNIX's kwin-screenshot. The main thread turns
+    it into a soft texture. Shots live in /run/duo-ui/top/<system>.png,
+    so they last while the device is on; each system is retaken now and
+    then, in case the theme's picture changed.
+    """
+
+    SETTLE = 0.8         # s the carousel must rest on a system first
+    RETAKE = 300         # s before a system's picture is taken again
+    TOOL = "/usr/bin/kwin-screenshot"
+
+    def __init__(self, ren):
+        self.ren = ren
+        self.on = os.environ.get("DUO_MIRROR", "1") != "0" and (
+            os.access(self.TOOL, os.X_OK) or os.environ.get("DUO_MIRROR_TOOL"))
+        self.tool = os.environ.get("DUO_MIRROR_TOOL", self.TOOL)
+        self.dir = os.path.join(RUN, "top")
+        self.output = top_output()
+        self.lock = threading.Lock()
+        self.busy = False
+        self.failed = 0
+        self.taken = {}          # system -> time of the last shot
+        self.tex = {}            # system -> (tex, w, h, mtime)
+        self.seen = ("", 0.0)    # system, since when it is highlighted
+
+    def path(self, system):
+        safe = "".join(c if c.isalnum() or c in "-_." else "_"
+                       for c in system)
+        return os.path.join(self.dir, safe + ".png")
+
+    def tick(self, system, now, quiet):
+        """Called every frame; quiet: nothing covers the top screen."""
+        if not self.on or not system:
+            return
+        if self.seen[0] != system:
+            self.seen = (system, now)
+            return
+        if not quiet or now - self.seen[1] < self.SETTLE:
+            return
+        last = self.taken.get(system, 0.0)
+        if last and now - last < self.RETAKE:
+            return
+        if self.failed >= 3:     # the tool doesn't work here: stop trying
+            return
+        with self.lock:
+            if self.busy:
+                return
+            self.busy = True
+        self.taken[system] = now
+        threading.Thread(target=self._take, args=(system,),
+                         daemon=True).start()
+
+    def _take(self, system):
+        import subprocess
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            out = self.path(system)
+            tmp = out + ".tmp.png"
+            r = subprocess.run([self.tool, "--screen", self.output, tmp],
+                               timeout=15, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE)
+            if r.returncode == 0 and os.path.getsize(tmp) > 0:
+                os.replace(tmp, out)
+                self.failed = 0
+            else:
+                self.failed += 1
+                sys.stderr.write("duo-shelf: top screenshot failed: %s\n"
+                                 % r.stderr.decode("utf-8", "replace")[-200:])
+        except Exception as e:
+            self.failed += 1
+            sys.stderr.write("duo-shelf: top screenshot failed: %s\n" % e)
+        finally:
+            with self.lock:
+                self.busy = False
+
+    def get(self, system):
+        """(tex, w, h) of the system's soft picture, or None."""
+        if not self.on or not system:
+            return None
+        p = self.path(system)
+        try:
+            mtime = os.stat(p).st_mtime
+        except OSError:
+            return None
+        hit = self.tex.get(system)
+        if hit and hit[3] == mtime:
+            return hit[:3]
+        if IMG is not None:
+            surf = img_load_file(p.encode())
+        else:  # test machines without SDL2_image: a .bmp under that name
+            rw = rw_file(p.encode(), b"rb")
+            surf = load_bmp(rw, 1) if rw else None
+        if not surf:
+            return hit[:3] if hit else None
+        e = soften(self.ren, surf)
+        surf_free(surf)
+        if not e:
+            return hit[:3] if hit else None
+        if hit:
+            tex_free(hit[0])
+        if len(self.tex) >= 24:  # keep the memory small
+            old = min(self.tex, key=lambda k: self.tex[k][3])
+            tex_free(self.tex.pop(old)[0])
+        self.tex[system] = e + (mtime,)
+        return e
+
+
 # ========================================================= theme look
 
 
@@ -830,7 +1159,7 @@ class Gamepad:
         self.lock = threading.Lock()
         self.queue = []
         self.stick = 0.0
-        self.ok_key = int(os.environ.get("DUO_OK", "0x130"), 0)
+        self.ok_key = int(os.environ.get("DUO_OK", "0x131"), 0)
         self.axis = int(os.environ.get("DUO_STICK", "4"), 0)
         self.lo, self.hi = -32767, 32767
         threading.Thread(target=self._run, daemon=True).start()
@@ -976,6 +1305,117 @@ class Gamepad:
         return out
 
 
+class SystemKeys:
+    """Home and Return, from every input device that has them.
+
+    Read without grabbing, next to whatever else reads the pad (ES, an
+    emulator, the Gamepad thread above), so they work whatever runs on
+    either screen. A key counts on release, as a tap: if another button
+    went down while it was held (a hotkey combo, Home being the hotkey
+    button in RetroArch and ROCKNIX), it does nothing.
+    """
+
+    KEY_F1 = 0x3b          # what InputPlumber's keyboard sends for Return
+    TAP = 0.8              # s; held longer, it isn't a tap
+
+    def __init__(self):
+        self.home = int(os.environ.get("DUO_HOME", "0x13c"), 0)
+        self.back = int(os.environ.get("DUO_RETURN", "0x116"), 0)
+        self.lock = threading.Lock()
+        self.queue = []
+        self.last = {}           # key -> time it last counted
+        self.readers = {}        # node -> thread
+        threading.Thread(target=self._scan, daemon=True).start()
+
+    def _wants(self, node):
+        """Which of our keys the device has ({code: name}), or {}."""
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return {}
+        try:
+            try:
+                name = fcntl.ioctl(fd, Gamepad.EVIOCGNAME, bytes(256))
+                name = name.split(b"\0", 1)[0].decode("utf-8", "replace")
+                bits = fcntl.ioctl(fd, Gamepad.EVIOCGBIT_KEY, bytes(96))
+            except OSError:
+                return {}
+        finally:
+            os.close(fd)
+
+        def has(code):
+            return code // 8 < len(bits) and bits[code // 8] & (1 << code % 8)
+        out = {}
+        if has(self.home):
+            out[self.home] = "home"
+        if has(self.back):
+            out[self.back] = "return"
+        # F1 only from InputPlumber's virtual keyboard, not a real one
+        if "plumber" in name.lower() and has(self.KEY_F1):
+            out[self.KEY_F1] = "return"
+        return out
+
+    def _scan(self):
+        while True:
+            for node in sorted(glob.glob("/dev/input/event*")):
+                t = self.readers.get(node)
+                if t and t.is_alive():
+                    continue
+                keys = self._wants(node)
+                if keys:
+                    t = threading.Thread(target=self._read, args=(node, keys),
+                                         daemon=True)
+                    self.readers[node] = t
+                    t.start()
+            time.sleep(3)
+
+    def _read(self, node, keys):
+        try:
+            fd = os.open(node, os.O_RDONLY)
+        except OSError:
+            return
+        down = {}                # code -> (time, spoiled)
+        try:
+            while True:
+                chunk = os.read(fd, 24 * 32)
+                if not chunk:
+                    return
+                for o in range(0, len(chunk) - 23, 24):
+                    _, _, kind, code, value = struct.unpack_from(
+                        "<qqHHi", chunk, o)
+                    if kind != 1 or value == 2:
+                        continue
+                    if code in keys:
+                        if value == 1:
+                            down[code] = (time.time(), False)
+                        elif code in down:
+                            t0, spoiled = down.pop(code)
+                            if not spoiled and time.time() - t0 < self.TAP:
+                                self._push(keys[code])
+                    elif value == 1 and down:
+                        for c in down:  # a combo: not a tap any more
+                            down[c] = (down[c][0], True)
+        except OSError:
+            return               # unplugged; _scan finds it again
+        finally:
+            os.close(fd)
+
+    def _push(self, what):
+        """Queues a key; the same key from a second device (the pad and
+        its InputPlumber copy) at the same moment counts once."""
+        now = time.time()
+        with self.lock:
+            if self.last.get(what, 0.0) > now - 0.25:
+                return
+            self.last[what] = now
+            self.queue.append(what)
+
+    def take(self):
+        with self.lock:
+            out, self.queue = self.queue, []
+        return out
+
+
 # =========================================================== keyboard
 
 
@@ -1019,8 +1459,8 @@ class Keyboard:
         self.flash = (None, 0.0)
         self.hold = None        # ("move", dx, dy) or ("back",)
         self.hold_t = 0.0
-        self.keys_ok = int(os.environ.get("DUO_OK", "0x130"), 0)
-        self.keys_b = int(os.environ.get("DUO_BACK", "0x131"), 0)
+        self.keys_ok = int(os.environ.get("DUO_OK", "0x131"), 0)
+        self.keys_b = int(os.environ.get("DUO_BACK", "0x130"), 0)
         self.keys_x = int(os.environ.get("DUO_X", "0x133"), 0)
         self.keys_y = int(os.environ.get("DUO_Y", "0x134"), 0)
 
@@ -1296,20 +1736,23 @@ class Layout:
         u = H / 100.0
         self.u = u
         self.head = int(13 * u)
-        self.rail = max(int(W * 0.065), int(7 * u))     # slim side rail
-        self.list_x = int(2.2 * u)
-        self.list_w = W - self.rail - self.list_x - int(1.2 * u)
-        self.top = self.head + int(1.4 * u)
-        self.view = H - self.top
+        self.rail = max(int(W * 0.060), int(6.5 * u))   # slim side rail
+        self.edge = int(1.6 * u)                        # rail to screen edge
+        rx = W - self.rail - self.edge
+        self.rail_x = rx
+        # the list (and its selector) keeps clear of both screen edges
+        # and of the rail
+        self.list_x = int(4.0 * u)
+        self.list_w = rx - int(3.5 * u) - self.list_x
+        self.top = self.head + int(2.0 * u)
+        self.view = H - self.top - int(1.0 * u)
         self.row = int(15.5 * u)
         self.gap = max(2, int(1.0 * u))
-        self.cover = self.row - self.gap - int(2.4 * u)
-        self.radius = int(1.6 * u)
+        self.cover = self.row - self.gap - int(3.0 * u)
+        self.radius = int(2.4 * u)
         # rail: up button, track, down button (slim, pill-shaped)
         self.btn = int(self.rail - 1.8 * u)             # button width
         self.btn_h = int(11 * u)                        # button height
-        rx = W - self.rail
-        self.rail_x = rx
         self.up = Rect(int(rx + (self.rail - self.btn) / 2),
                        int(self.top), self.btn, self.btn_h)
         self.down = Rect(self.up.x, int(H - self.btn_h - 1.4 * u),
@@ -1450,6 +1893,17 @@ def draw_backdrop(ren, L, top, bot):
              L.H * (k + 1) // bands - y0 + 1)
 
 
+def draw_shade(ren, L):
+    """Darker towards the bottom and behind the header, so the list
+    reads well on any picture."""
+    bands = 24
+    for k in range(bands):
+        f = k / (bands - 1.0)
+        y0 = L.H * k // bands
+        fill(ren, (0, 0, 0, int(70 * f * f)), 0, y0, L.W,
+             L.H * (k + 1) // bands - y0)
+
+
 def draw_header(ren, txt, L, top, label, title, sel, n, icon=None,
                 shot=None, logo=None):
     u = L.u
@@ -1481,6 +1935,7 @@ def draw_header(ren, txt, L, top, label, title, sel, n, icon=None,
         x += pw + int(2.2 * u)
     right = "%d / %d" % (sel + 1, n) if n else ""
     rw = txt.width(right, "Medium", int(size * 0.78)) if right else 0
+    count_x = L.W - rw - int(3 * u)
     if shot:  # the selected game's screenshot, left of the counter
         t, sw, sh = shot
         bh = int(L.head * 0.78)
@@ -1495,7 +1950,7 @@ def draw_header(ren, txt, L, top, label, title, sel, n, icon=None,
              L.W - x - rw - int(4 * u))
     if right:
         txt.draw(right, "Medium", int(size * 0.78), (230, 232, 240),
-                 L.W - rw - int(3 * u),
+                 count_x,
                  (L.head - int(size * 0.78 * 1.2)) // 2, alpha=200)
 
 
@@ -1513,66 +1968,108 @@ def draw_feature(ren, L, art):
     tex_alpha(t, 255)
 
 
-def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now):
+def focus_of(i, L, sel_y):
+    """How much row i is the selected one, 0..1. Follows the gliding
+    selector, so the glow fades from one game to the next."""
+    return max(0.0, 1.0 - abs(i * L.row - sel_y) / float(L.row))
+
+
+def draw_glow_text(txt, s, weight, px, col, x, y, maxw, light, amount):
+    """Text with a soft halo of the system's light colour behind it."""
+    if amount > 0.02:
+        # light smeared in rings around the letters reads as a glow
+        for k, frac in ((1, 0.07), (2, 0.14), (3, 0.22)):
+            rad = max(1, int(px * frac))
+            for n in range(12):
+                a = n * math.pi / 6
+                txt.draw(s, weight, px, light,
+                         x + int(rad * math.cos(a)),
+                         y + int(rad * math.sin(a)), maxw,
+                         alpha=int((34, 20, 11)[k - 1] * amount))
+    return txt.draw(s, weight, px, col, x, y, maxw,
+                    alpha=int(160 + 95 * min(amount, 1.0)))
+
+
+def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
     u = L.u
-    clip_rect(ren, ctypes.byref(Rect(0, L.top, L.rail_x, L.view)))
+    clip_rect(ren, ctypes.byref(Rect(0, L.top - int(1.5 * u), L.rail_x,
+                                     L.view + int(3 * u))))
     first = max(0, int(sc.off // L.row))
     last = min(len(games) - 1, int((sc.off + L.view) // L.row))
     for i in range(max(0, first - 4), min(len(games), last + 5)):
         covers.want(games[i].art)
-    accent = mix(top, WHITE, 0.15)
     name_px = int(L.row * 0.235)
     info_px = int(L.row * 0.165)
+    h = L.row - L.gap
+    light = mix(top, WHITE, 0.55)
+    # the glow breathes gently while it rests; a tap or A flashes it
+    breathe = 0.88 + 0.12 * math.sin(now * 2.6)
+    tap = 0.0
+    if flash[0] >= 0:
+        tap = max(0.0, 1.0 - (now - flash[1]) / 0.6)
     for i in range(first, last + 1):
         g = games[i]
         y = L.top + i * L.row - int(sc.off)
-        h = L.row - L.gap
         x, w = L.list_x, L.list_w
-        if i == sel:
-            rounded(ren, accent + (235,), x, y, w, h, L.radius)
-            fill(ren, WHITE, x + int(0.9 * u), y + h // 4,
-                 max(3, int(0.7 * u)), h // 2)
-        else:
-            rounded(ren, (0, 0, 0, 64 if i % 2 else 92), x, y, w, h,
-                    L.radius)
-        if i == flash[0]:
-            k = max(0.0, 1.0 - (now - flash[1]) / 0.6)
-            rounded(ren, (255, 255, 255, int(170 * k)), x, y, w, h,
-                    L.radius)
-        cx = x + int(2.6 * u)
-        cy = y + (h - L.cover) // 2
-        rounded(ren, (0, 0, 0, 90), cx, cy, L.cover, L.cover,
-                L.radius // 2)
+        f = focus_of(i, L, sel_y)
+        f = f * f * (3 - 2 * f)                # eased
+        boost = f * (breathe + (tap if i == flash[0] else 0.0) * 0.6)
+        # the cover: a little bigger and haloed when selected
+        grow = 1.0 + 0.10 * f
+        size = int(L.cover * grow)
+        cx = x + int(2.2 * u) - (size - L.cover) // 2
+        cy = y + (h - size) // 2
         e = covers.get(g.art) if g.art else None
         if e:
             t, tw, th = e
-            render_copy(ren, t, None, ctypes.byref(Rect(
-                cx + (L.cover - tw) // 2, cy + (L.cover - th) // 2, tw, th)))
+            dw, dh = int(tw * grow), int(th * grow)
+            dx = cx + (size - dw) // 2
+            dy = cy + (size - dh) // 2
         else:
-            txt.draw(g.name[:1].upper(), "Bold", int(L.cover * 0.45),
-                     WHITE, cx, cy + int(L.cover * 0.22), L.cover,
-                     align="center", alpha=120)
-        tx = cx + L.cover + int(2.6 * u)
-        tw_max = x + w - tx - int(2.2 * u)
+            dw = dh = size
+            dx, dy = cx, cy
+        rr = max(3, int(L.radius * 0.6))
+        if boost > 0.02:
+            halo = int(7.0 * u)
+            glow(ren, light, dx, dy, dw, dh, rr, halo, int(235 * boost))
+            glow(ren, WHITE, dx, dy, dw, dh, rr, int(halo * 0.35),
+                 int(120 * boost))
+        if e:
+            rounded(ren, (0, 0, 0, int(70 * (1 - f))), dx + 2, dy + 3,
+                    dw, dh, 4)
+            tex_alpha(t, int(165 + 90 * f))
+            render_copy(ren, t, None, ctypes.byref(Rect(dx, dy, dw, dh)))
+            tex_alpha(t, 255)
+            if f > 0.02:  # a thin light rim on the selected cover
+                outline(ren, light + (int(220 * f),), dx - 1, dy - 1,
+                        dw + 2, dh + 2, rr, max(2, int(0.3 * u)))
+        else:
+            rounded(ren, (255, 255, 255, 26 + int(30 * f)), dx, dy, dw, dh,
+                    rr)
+            txt.draw(g.name[:1].upper(), "Bold", int(dw * 0.45),
+                     WHITE, dx, dy + int(dh * 0.22), dw,
+                     align="center", alpha=int(140 + 100 * f))
+        tx = x + int(2.2 * u) + L.cover + int(3.2 * u) + int(1.2 * u * f)
+        tw_max = x + w - tx - int(1.0 * u)
         on = i == sel
-        fg = INK if on else WHITE
-        sub = (40, 44, 60) if on else (205, 210, 225)
         weight = "Bold" if on else "SemiBold"
+        sub = mix((190, 196, 212), WHITE, f)
         if g.info:
-            txt.draw(g.name, weight, name_px, fg, tx,
-                     y + h // 2 - int(name_px * 1.25), tw_max)
+            draw_glow_text(txt, g.name, weight, name_px, WHITE, tx,
+                           y + h // 2 - int(name_px * 1.25), tw_max,
+                           light, boost)
             txt.draw(g.info, "Medium", info_px, sub, tx,
                      y + h // 2 + int(info_px * 0.15), tw_max,
-                     alpha=255 if on else 200)
+                     alpha=int(150 + 90 * f))
         else:
-            txt.draw(g.name, weight, name_px, fg, tx,
-                     y + (h - int(name_px * 1.2)) // 2, tw_max)
+            draw_glow_text(txt, g.name, weight, name_px, WHITE, tx,
+                           y + (h - int(name_px * 1.2)) // 2, tw_max,
+                           light, boost)
     clip_rect(ren, None)
 
 
 def draw_rail(ren, txt, L, sc, games, sel, pressed, top):
     u = L.u
-    fill(ren, (0, 0, 0, 55), L.rail_x, L.head, L.rail, L.H - L.head)
     for name, r in (("up", L.up), ("down", L.down)):
         col = mix(top, WHITE, 0.3) + (255,) if pressed == name \
             else (255, 255, 255, 34)
@@ -1725,6 +2222,9 @@ class Shelf:
         self.txt = Text(self.ren)
         self.pics = Pictures(self.ren)
         self.look = ThemeLook(self.pics)
+        self.mirror = TopMirror(self.ren)
+        self.keys = SystemKeys()
+        self.key_quiet = 0.0
         self.kb = Keyboard()
         self.pal = Palette()
         self.lib = Library()
@@ -1736,6 +2236,7 @@ class Shelf:
         self.sel_seen = -1
         self.system = ""
         self.sel = 0
+        self.sel_y = 0.0
         self.flash = (-1, 0.0)
         self.pressed = None
         self.dragging_track = False
@@ -1848,6 +2349,47 @@ class Shelf:
         self.sc.aim(base + d * step * L.row)
         self.sel = min(max(self.sel + d * step, 0), n - 1)
 
+    def to_top(self):
+        """The list back to its first game."""
+        self.sel = 0
+        self.sc.aim(0)
+
+    def system_keys(self, L, now):
+        """Home and Return, whatever runs on either screen."""
+        for key in self.keys.take():
+            if now < self.key_quiet:   # a game is still closing
+                continue
+            if DEBUG:
+                sys.stderr.write("duo-shelf: %s\n" % key)
+            if self.dark:              # the screensaver: just wake up
+                threading.Thread(target=es_awake, daemon=True).start()
+                continue
+            if self.hidden or os.path.exists(GAME_FILE):
+                # in a game: both leave it; ES gets Home once it is back
+                self.key_quiet = now + 2.0
+                threading.Thread(target=quit_game, daemon=True).start()
+                if key == "home":
+                    self.to_top()
+                    threading.Thread(target=es_post, args=("/duo/home",),
+                                     daemon=True).start()
+                continue
+            if self.kb.open:
+                self.kb.send("cancel")
+                if key == "home":
+                    self.to_top()
+                    threading.Thread(target=es_post, args=("/duo/home",),
+                                     daemon=True).start()
+                continue
+            if key == "home":
+                self.to_top()
+                threading.Thread(target=es_post, args=("/duo/home",),
+                                 daemon=True).start()
+            elif os.path.exists(MENU_FILE):
+                threading.Thread(target=es_post, args=("/duo/back",),
+                                 daemon=True).start()
+            else:                      # nothing open: back to the top
+                self.to_top()
+
     def gamepad(self, L, now):
         acts = self.pad.take()
         if self.hidden or self.dark:   # in a game, or ES is waking up
@@ -1906,6 +2448,7 @@ class Shelf:
         if s != self.system:
             self.system = s
             self.sel = 0
+            self.sel_y = 0.0
             self.sc.reset()
         if self.system:
             self.lib.request(self.system)
@@ -1933,8 +2476,15 @@ class Shelf:
         if look and look.accent:
             top = look.accent
             bot = mix(look.accent, (0, 0, 0), 0.8)
-        art = self.pics.file(look.art, 0, 0) if look and look.art else None
-        if art:
+        mirror = self.mirror.get(self.system)
+        art = None
+        if not mirror and look and look.art:
+            art = self.pics.file(look.art, 0, 0)
+        if mirror:  # the top screen's own picture, soft and darkened
+            draw_cover(self.ren, mirror, L.W, L.H)
+            fill(self.ren, (0, 0, 0, 135), 0, 0, L.W, L.H)
+            draw_shade(self.ren, L)
+        elif art:
             draw_cover(self.ren, art, L.W, L.H)
             fill(self.ren, (0, 0, 0, 150), 0, 0, L.W, L.H)
         else:
@@ -1978,6 +2528,12 @@ class Shelf:
         self.sc.step(now - self.last_frame, n * L.row - L.view)
         if self.flash[0] >= 0 and now - self.flash[1] > 0.6:
             self.flash = (-1, 0.0)
+        goal = min(self.sel, max(n - 1, 0)) * L.row
+        d = goal - self.sel_y
+        if abs(d) > 6 * L.row or abs(d) < 0.5:   # far jumps don't glide
+            self.sel_y = float(goal)
+        else:
+            self.sel_y += d * min(1.0, (now - self.last_frame) * 20)
 
         top, bot, label, logo = self.style(L)
         icon = self.pics.get("icon", self.system) if self.system else None
@@ -1995,9 +2551,10 @@ class Shelf:
         draw_header(self.ren, self.txt, L, top, label, title,
                     min(self.sel, max(n - 1, 0)), n, icon, shot, logo)
         if games:
-            draw_feature(self.ren, L, feature)
+            if not self.mirror.get(self.system):
+                draw_feature(self.ren, L, feature)
             draw_rows(self.ren, self.txt, self.covers, L, self.sc, games,
-                      self.sel, self.flash, top, now)
+                      self.sel, self.flash, top, now, self.sel_y)
         elif not self.system:
             draw_message(self.ren, self.txt, L, "Waiting for EmulationStation…")
         elif self.lib.error and games is None:
@@ -2033,7 +2590,11 @@ class Shelf:
         surf_free(surf)
 
     def busy(self):
-        return bool(self.hold or self.pad.stick or self.sc.moving or
+        n = len(self.games())
+        gliding = n and abs(min(self.sel, n - 1) * Layout(*size_of(
+            self.ren)).row - self.sel_y) >= 0.5
+        return bool(gliding or self.hold or self.pad.stick or
+                    self.sc.moving or
                     self.kb.open or
                     self.flash[0] >= 0 or self.pressed or
                     (self.covers and self.covers.busy()) or
@@ -2056,7 +2617,11 @@ class Shelf:
             now = time.time()
             self.poll(now)
             L = Layout(*size_of(self.ren))
+            self.system_keys(L, now)
             self.gamepad(L, now)
+            quiet = not (self.hidden or self.dark or self.kb.open or
+                         os.path.exists(MENU_FILE))
+            self.mirror.tick(self.system, now, quiet)
             if not self.hidden:
                 self.frame(L, now)
             self.last_frame = now

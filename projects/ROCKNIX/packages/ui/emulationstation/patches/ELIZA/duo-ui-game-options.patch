@@ -1,6 +1,6 @@
 diff -ruN a/es-app/src/services/HttpServerThread.cpp b/es-app/src/services/HttpServerThread.cpp
---- a/es-app/src/services/HttpServerThread.cpp	2026-12-21 01:28:19.299487062 +0100
-+++ b/es-app/src/services/HttpServerThread.cpp	2026-12-21 20:33:51.995275310 +0100
+--- a/es-app/src/services/HttpServerThread.cpp	2026-12-21 21:17:47.753125891 +0100
++++ b/es-app/src/services/HttpServerThread.cpp	2026-12-21 21:17:47.762716908 +0100
 @@ -24,6 +24,7 @@
  #include "scrapers/ThreadedScraper.h"
  #include "guis/GuiUpdate.h"
@@ -9,7 +9,7 @@ diff -ruN a/es-app/src/services/HttpServerThread.cpp b/es-app/src/services/HttpS
  
  /* 
  
-@@ -596,6 +597,130 @@
+@@ -596,6 +597,173 @@
          res.set_content("OK", "text/plain");
  	});
  
@@ -93,6 +93,49 @@ diff -ruN a/es-app/src/services/HttpServerThread.cpp b/es-app/src/services/HttpS
 +		Window* w = mWindow;
 +		mWindow->postToUiThread([w]() { w->cancelScreenSaver(); });
 +		res.set_content("OK", "text/html");
++	});
++
++	// Retroid Pocket Duo: the Return button, read by duo-shelf whatever has
++	// the pad. Closes the topmost menu, popup or text bar on the top
++	// screen, like B there. Answers "closed" or "none".
++	mHttpServer->Post("/duo/back", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		bool open = mWindow->getGuiStackSize() > 1;
++		Window* w = mWindow;
++		mWindow->postToUiThread([w]() {
++			w->cancelScreenSaver();
++			GuiComponent* top = w->peekGui();
++			if (top != nullptr && top != ViewController::get() && w->getGuiStackSize() > 1)
++				delete top;
++		});
++		res.set_content(open ? "closed" : "none", "text/plain");
++	});
++
++	// Retroid Pocket Duo: the Home button. Closes every menu, popup and
++	// text bar on the top screen and goes back to the first system.
++	mHttpServer->Post("/duo/home", [this](const httplib::Request& req, httplib::Response& res)
++	{
++		if (!isAllowed(req, res))
++			return;
++
++		Window* w = mWindow;
++		mWindow->postToUiThread([w]() {
++			w->cancelScreenSaver();
++			for (int guard = 0; guard < 32 && w->getGuiStackSize() > 1; guard++)
++			{
++				GuiComponent* top = w->peekGui();
++				if (top == nullptr || top == ViewController::get())
++					break;
++				delete top;
++			}
++			SystemData* first = SystemData::getFirstVisibleSystem();
++			if (first != nullptr)
++				ViewController::get()->goToSystemView(first);
++		});
++		res.set_content("OK", "text/plain");
 +	});
 +
 +	// Retroid Pocket Duo: the bottom screen (duo-shelf) asks for a game's
