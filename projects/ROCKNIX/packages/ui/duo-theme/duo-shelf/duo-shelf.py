@@ -1,0 +1,1908 @@
+#!/usr/bin/env python3
+"""duo-shelf: the bottom-screen game shelf of the Duo theme.
+
+Retroid Pocket Duo (ELIZA). EmulationStation runs on the top screen
+with the Duo theme and only shows systems and tools. This program
+fills the bottom screen with the games of whichever system is
+highlighted up there, in that system's own colours.
+
+  touch    drag to scroll, tap a game to start it, hold a game for
+           its options (emulator, core, ...) on the top screen,
+           up/down buttons on the right page the list,
+           tap or drag the rail between them to jump
+  pad      d-pad up/down moves the selector (hold to repeat),
+           L1/R1 page, A starts the selected game, Select opens its
+           options (emulator, core, ...) on the top screen,
+           right stick scrolls
+
+Text boxes (search, Wi-Fi password, ...): with the ES keyboard patch,
+ES shows a slim text bar on the top screen and writes
+/run/duo-ui/keyboard; this program then swaps the game list for a
+keyboard and sends the keys to ES through the /run/duo-ui/keys FIFO.
+
+  keyboard  tap keys, or d-pad + A; B backspace, X space, Y shift,
+            L1 letters/symbols, Start OK, Select cancel
+
+It talks to ES through ES's local web API (DUO_API), learns the
+highlighted system from /run/duo-ui/system (written by ES's
+system-selected script) and hides itself while /run/duo-ui/game
+exists. While it runs, /run/duo-ui/active tells the patched ES to
+keep the top screen to sliding and the Start menu; while a menu is
+open there (/run/duo-ui/menu) this screen pauses and leaves the pad
+to the menu.
+
+Environment:
+  DUO_API      ES web API, default http://127.0.0.1:1234
+  DUO_RUN      state folder, default /run/duo-ui
+  DUO_DISPLAY  SDL display index of the bottom screen (default: 4:3 one)
+  DUO_PAD      evdev node of the gamepad (default: name has "Gamepad")
+  DUO_OK       evdev key code that starts a game (default 0x130)
+  DUO_OPTIONS  evdev key code that opens a game's options (default
+               0x13a, Select)
+  DUO_BACK, DUO_X, DUO_Y  evdev codes of B, X, Y for the keyboard
+               (defaults 0x131, 0x133, 0x134)
+  DUO_STICK    evdev axis of the scroll stick (default 4, ABS_RY)
+  DUO_PALETTE  colour file, default next to this program or
+               /usr/share/duo-shelf/palette.json
+  DUO_FONTS    folder with Inter-*.otf, default the theme's fonts
+  DUO_ART      the theme's _art folder (shelf backdrops and icons)
+  DUO_DEBUG    print pad events
+  DUO_COLLAGE  folder for the top-screen cover collages,
+               default /storage/.cache/duo-shelf/top ("" turns them off)
+  DUO_SHOT     save the screen to this .bmp after a few seconds, then go on
+"""
+import atexit
+import colorsys
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zlib
+
+API = os.environ.get("DUO_API", "http://127.0.0.1:1234")
+RUN = os.environ.get("DUO_RUN", "/run/duo-ui")
+SYSTEM_FILE = RUN + "/system"
+ACTIVE_FILE = RUN + "/active"
+GAME_FILE = RUN + "/game"
+MENU_FILE = RUN + "/menu"
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEBUG = bool(os.environ.get("DUO_DEBUG"))
+WEB = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# ================================================================= SDL2
+
+
+def load(*names):
+    for n in names:
+        try:
+            return ctypes.CDLL(n)
+        except OSError:
+            pass
+    return None
+
+
+SDL = load("libSDL2-2.0.so.0", "libSDL2.so")
+TTF = load("libSDL2_ttf-2.0.so.0", "libSDL2_ttf.so")
+IMG = load("libSDL2_image-2.0.so.0", "libSDL2_image.so")
+if SDL is None:
+    sys.exit("duo-shelf: SDL2 not found")
+
+c_int, c_u32, c_u8 = ctypes.c_int, ctypes.c_uint32, ctypes.c_uint8
+c_ptr, c_str = ctypes.c_void_p, ctypes.c_char_p
+
+
+class Rect(ctypes.Structure):
+    _fields_ = [("x", c_int), ("y", c_int), ("w", c_int), ("h", c_int)]
+
+
+class Colour(ctypes.Structure):
+    _fields_ = [("r", c_u8), ("g", c_u8), ("b", c_u8), ("a", c_u8)]
+
+
+class Surface(ctypes.Structure):
+    _fields_ = [("flags", c_u32), ("format", c_ptr),
+                ("w", c_int), ("h", c_int)]
+
+
+p_int, p_rect = ctypes.POINTER(c_int), ctypes.POINTER(Rect)
+
+
+def bind(lib, name, res, *args):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = res, list(args)
+    return f
+
+
+sdl_init = bind(SDL, "SDL_Init", c_int, c_u32)
+sdl_quit = bind(SDL, "SDL_Quit", None)
+sdl_hint = bind(SDL, "SDL_SetHint", c_int, c_str, c_str)
+sdl_error = bind(SDL, "SDL_GetError", c_str)
+num_displays = bind(SDL, "SDL_GetNumVideoDisplays", c_int)
+display_bounds = bind(SDL, "SDL_GetDisplayBounds", c_int, c_int, p_rect)
+create_window = bind(SDL, "SDL_CreateWindow", c_ptr,
+                     c_str, c_int, c_int, c_int, c_int, c_u32)
+show_window = bind(SDL, "SDL_ShowWindow", None, c_ptr)
+hide_window = bind(SDL, "SDL_HideWindow", None, c_ptr)
+show_cursor = bind(SDL, "SDL_ShowCursor", c_int, c_int)
+create_renderer = bind(SDL, "SDL_CreateRenderer", c_ptr, c_ptr, c_int, c_u32)
+output_size = bind(SDL, "SDL_GetRendererOutputSize", c_int,
+                   c_ptr, p_int, p_int)
+draw_colour = bind(SDL, "SDL_SetRenderDrawColor", c_int,
+                   c_ptr, c_u8, c_u8, c_u8, c_u8)
+blend_mode = bind(SDL, "SDL_SetRenderDrawBlendMode", c_int, c_ptr, c_int)
+clear = bind(SDL, "SDL_RenderClear", c_int, c_ptr)
+fill_rect = bind(SDL, "SDL_RenderFillRect", c_int, c_ptr, p_rect)
+clip_rect = bind(SDL, "SDL_RenderSetClipRect", c_int, c_ptr, p_rect)
+render_copy = bind(SDL, "SDL_RenderCopy", c_int, c_ptr, c_ptr, p_rect, p_rect)
+present = bind(SDL, "SDL_RenderPresent", None, c_ptr)
+wait_event = bind(SDL, "SDL_WaitEventTimeout", c_int, c_ptr, c_int)
+tex_from_surface = bind(SDL, "SDL_CreateTextureFromSurface",
+                        c_ptr, c_ptr, c_ptr)
+tex_query = bind(SDL, "SDL_QueryTexture", c_int,
+                 c_ptr, c_ptr, c_ptr, p_int, p_int)
+tex_alpha = bind(SDL, "SDL_SetTextureAlphaMod", c_int, c_ptr, c_u8)
+tex_free = bind(SDL, "SDL_DestroyTexture", None, c_ptr)
+surf_free = bind(SDL, "SDL_FreeSurface", None, c_ptr)
+surf_new = bind(SDL, "SDL_CreateRGBSurfaceWithFormat", c_ptr,
+                c_u32, c_int, c_int, c_int, c_u32)
+blit_scaled = bind(SDL, "SDL_UpperBlitScaled", c_int,
+                   c_ptr, p_rect, c_ptr, p_rect)
+rw_mem = bind(SDL, "SDL_RWFromConstMem", c_ptr, c_str, c_int)
+rw_file = bind(SDL, "SDL_RWFromFile", c_ptr, c_str, c_str)
+read_pixels = bind(SDL, "SDL_RenderReadPixels", c_int,
+                   c_ptr, p_rect, c_u32, c_ptr, c_int)
+save_bmp = bind(SDL, "SDL_SaveBMP_RW", c_int, c_ptr, c_ptr, c_int)
+surf_alpha = bind(SDL, "SDL_SetSurfaceAlphaMod", c_int, c_ptr, c_u8)
+surf_blend = bind(SDL, "SDL_SetSurfaceBlendMode", c_int, c_ptr, c_int)
+surf_fill = bind(SDL, "SDL_FillRect", c_int, c_ptr, p_rect, c_u32)
+surf_convert = bind(SDL, "SDL_ConvertSurfaceFormat", c_ptr, c_ptr, c_u32, c_u32)
+load_bmp = bind(SDL, "SDL_LoadBMP_RW", c_ptr, c_ptr, c_int)
+if IMG is not None:
+    img_load = bind(IMG, "IMG_Load_RW", c_ptr, c_ptr, c_int)
+    img_load_file = bind(IMG, "IMG_Load", c_ptr, c_str)
+    try:
+        img_save_jpg = bind(IMG, "IMG_SaveJPG", c_int, c_ptr, c_str, c_int)
+    except AttributeError:  # SDL2_image older than 2.0.2
+        img_save_jpg = None
+if TTF is not None:
+    ttf_init = bind(TTF, "TTF_Init", c_int)
+    ttf_open = bind(TTF, "TTF_OpenFont", c_ptr, c_str, c_int)
+    ttf_render = bind(TTF, "TTF_RenderUTF8_Blended", c_ptr,
+                      c_ptr, c_str, Colour)
+    ttf_size = bind(TTF, "TTF_SizeUTF8", c_int, c_ptr, c_str, p_int, p_int)
+
+INIT_VIDEO = 0x20
+WIN_FLAGS = 0x1001 | 0x2000          # fullscreen desktop, high dpi
+WIN_POS_ON = 0x1FFF0000              # SDL_WINDOWPOS_UNDEFINED_DISPLAY(n)
+ARGB8888 = 0x16362004
+EV_QUIT, EV_KEYDOWN = 0x100, 0x300
+EV_MOTION, EV_MDOWN, EV_MUP = 0x400, 0x401, 0x402
+EV_FDOWN, EV_FUP, EV_FMOTION = 0x700, 0x701, 0x702
+TOUCH_EVENTS = (EV_FDOWN, EV_FUP, EV_FMOTION, EV_MDOWN, EV_MUP, EV_MOTION)
+TOUCH_MOUSE_ID = 0xFFFFFFFF
+
+
+def size_of(ren):
+    w, h = c_int(), c_int()
+    output_size(ren, ctypes.byref(w), ctypes.byref(h))
+    return w.value, h.value
+
+
+def fill(ren, col, x, y, w, h):
+    if w <= 0 or h <= 0:
+        return
+    a = col[3] if len(col) > 3 else 255
+    draw_colour(ren, col[0], col[1], col[2], a)
+    fill_rect(ren, ctypes.byref(Rect(int(x), int(y), int(w), int(h))))
+
+
+def rounded(ren, col, x, y, w, h, r):
+    """Filled rectangle with rounded corners, from horizontal spans."""
+    x, y, w, h = int(x), int(y), int(w), int(h)
+    r = int(max(0, min(r, w // 2, h // 2)))
+    if r == 0:
+        fill(ren, col, x, y, w, h)
+        return
+    fill(ren, col, x, y + r, w, h - 2 * r)
+    for k in range(r):
+        dy = r - k - 0.5
+        inset = r - int(round((r * r - dy * dy) ** 0.5))
+        fill(ren, col, x + inset, y + k, w - 2 * inset, 1)
+        fill(ren, col, x + inset, y + h - 1 - k, w - 2 * inset, 1)
+
+
+def triangle(ren, col, cx, cy, size, up):
+    h = int(size * 0.55)
+    for k in range(h):
+        f = (k + 1) / h if up else (h - k) / h
+        w = max(2, int(size * f))
+        fill(ren, col, cx - w // 2, cy - h // 2 + k, w, 1)
+
+
+# ============================================================ colours
+
+
+def hex_rgb(s):
+    s = s.lstrip("#")
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(a, b, f):
+    return tuple(int(a[i] + (b[i] - a[i]) * f) for i in range(3))
+
+
+class Palette:
+    """System colours shared with the top-screen theme."""
+
+    def __init__(self):
+        self.table = {}
+        for p in (os.environ.get("DUO_PALETTE", ""),
+                  os.path.join(HERE, "palette.json"),
+                  "/usr/share/duo-shelf/palette.json"):
+            if p and os.path.exists(p):
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        self.table = json.load(f)
+                    break
+                except (OSError, ValueError):
+                    pass
+
+    def get(self, name):
+        """(top, bottom, label) for a system."""
+        e = self.table.get(name)
+        if e:
+            return hex_rgb(e["top"]), hex_rgb(e["bottom"]), e.get("label", "")
+        if not name:
+            e = self.table.get("_default")
+            if e:
+                return hex_rgb(e["top"]), hex_rgb(e["bottom"]), ""
+            return (60, 74, 138), (11, 16, 38), ""
+        hue = (zlib.crc32(name.encode()) % 360) / 360.0
+        top = colorsys.hsv_to_rgb(hue, 0.65, 0.78)
+        bot = colorsys.hsv_to_rgb(hue, 0.75, 0.18)
+        return (tuple(int(v * 255) for v in top),
+                tuple(int(v * 255) for v in bot), name.upper())
+
+
+# =============================================================== text
+
+
+def font_dir():
+    for d in (os.environ.get("DUO_FONTS", ""),
+              "/usr/share/themes/es-theme-duo/fonts",
+              os.path.join(HERE, "..", "es-theme-duo", "fonts")):
+        if d and os.path.exists(os.path.join(d, "Inter-Medium.otf")):
+            return d
+    return None
+
+
+def any_font():
+    for f in sorted(glob.glob("/usr/share/fonts/**/*.[ot]t[fc]",
+                              recursive=True)):
+        b = os.path.basename(f)
+        if "Sans-Regular" in b or b == "DejaVuSans.ttf":
+            return f
+    return None
+
+
+class Text:
+    """Text through SDL2_ttf, cached as textures; silent if missing."""
+
+    WEIGHTS = ("Regular", "Medium", "SemiBold", "Bold")
+
+    def __init__(self, ren):
+        self.ren = ren
+        self.files = {}
+        self.fonts = {}
+        self.cache = {}
+        if TTF is None or ttf_init() != 0:
+            return
+        d = font_dir()
+        spare = any_font()
+        for w in self.WEIGHTS:
+            p = os.path.join(d, "Inter-%s.otf" % w) if d else None
+            self.files[w] = p if p and os.path.exists(p) else spare
+
+    @property
+    def ok(self):
+        return any(self.files.values())
+
+    def font(self, weight, size):
+        key = (weight, size)
+        if key not in self.fonts:
+            p = self.files.get(weight)
+            self.fonts[key] = ttf_open(p.encode(), size) if p else None
+        return self.fonts[key]
+
+    def texture(self, s, weight, size, col):
+        key = (s, weight, size, col)
+        hit = self.cache.get(key)
+        if hit:
+            return hit
+        if len(self.cache) > 500:
+            for t, _, _ in self.cache.values():
+                tex_free(t)
+            self.cache.clear()
+        f = self.font(weight, max(6, int(size)))
+        if not f:
+            return None
+        surf = ttf_render(f, s.encode(), Colour(col[0], col[1], col[2], 255))
+        if not surf:
+            return None
+        t = tex_from_surface(self.ren, surf)
+        surf_free(surf)
+        if not t:
+            return None
+        w, h = c_int(), c_int()
+        tex_query(t, None, None, ctypes.byref(w), ctypes.byref(h))
+        self.cache[key] = (t, w.value, h.value)
+        return self.cache[key]
+
+    def width(self, s, weight, size):
+        e = self.texture(s, weight, size, (255, 255, 255)) if s else None
+        return e[1] if e else 0
+
+    def draw(self, s, weight, size, col, x, y, maxw=0, align="left",
+             alpha=255):
+        """Draws s with its top at y; clips (with a fade) at maxw."""
+        if not s or not self.ok:
+            return 0
+        e = self.texture(s, weight, size, col[:3])
+        if not e:
+            return 0
+        t, w, h = e
+        show = min(w, int(maxw)) if maxw else w
+        if align == "center" and maxw:
+            x += (maxw - show) // 2
+        elif align == "right" and maxw:
+            x += maxw - show
+        tex_alpha(t, alpha)
+        render_copy(self.ren, t, ctypes.byref(Rect(0, 0, show, h)),
+                    ctypes.byref(Rect(int(x), int(y), show, h)))
+        tex_alpha(t, 255)
+        return show
+
+
+# ========================================================== ES web API
+
+
+def api_json(path):
+    with WEB.open(API + path, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+class Game:
+    __slots__ = ("name", "path", "art", "shot", "info")
+
+    def __init__(self, name, path, art, shot, info):
+        self.name, self.path, self.art, self.info = name, path, art, info
+        self.shot = shot
+
+
+def open_options(path):
+    """Asks ES (duo-ui-game-options.patch) for the game's options."""
+    try:
+        req = urllib.request.Request(API + "/duo/options",
+                                     data=path.encode(), method="POST")
+        WEB.open(req, timeout=5).read()
+    except Exception as e:
+        sys.stderr.write("duo-shelf: options failed: %s\n" % e)
+
+
+def fetch_games(system):
+    data = api_json("/systems/" + urllib.parse.quote(system) + "/games")
+    if isinstance(data, dict):
+        data = data.get("games") or list(data.values())
+    out = []
+    for g in data or []:
+        if not isinstance(g, dict) or not g.get("path"):
+            continue
+        bits = [str(g[k]) for k in ("genre", "releasedate", "developer")
+                if g.get(k)]
+        if len(bits) > 1 and bits[1][:4].isdigit():
+            bits[1] = bits[1][:4]
+        cover = g.get("thumbnail") or g.get("image") or ""
+        shot = g.get("image") or ""
+        out.append(Game(str(g.get("name") or os.path.basename(g["path"])),
+                        g["path"], cover, shot if shot != cover else "",
+                        "  ·  ".join(bits[:2])))
+    out.sort(key=lambda g: g.name.casefold())
+    return out
+
+
+def fetch_system_names():
+    return {s.get("name", ""): s.get("fullname") or s.get("name", "")
+            for s in api_json("/systems")}
+
+
+def launch(path):
+    try:
+        req = urllib.request.Request(API + "/launch", data=path.encode(),
+                                     method="POST")
+        WEB.open(req, timeout=5).read()
+    except Exception as e:  # ES busy or gone; nothing to do but log
+        sys.stderr.write("duo-shelf: launch failed: %s\n" % e)
+
+
+class Library:
+    """Game lists per system, fetched off the main thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lists = {}
+        self.loading = set()
+        self.names = {}
+        self.error = ""
+
+    def request(self, system):
+        with self.lock:
+            hit = self.lists.get(system)
+            if system in self.loading or (hit and time.time() - hit[0] < 60):
+                return
+            self.loading.add(system)
+        threading.Thread(target=self._load, args=(system,),
+                         daemon=True).start()
+
+    def _load(self, system):
+        try:
+            if not self.names:
+                self.names = fetch_system_names()
+            games = fetch_games(system)
+            with self.lock:
+                self.lists[system] = (time.time(), games)
+            self.error = ""
+        except Exception as e:  # ES still starting, odd data, ...
+            self.error = str(e)[:70]
+        finally:
+            with self.lock:
+                self.loading.discard(system)
+
+    def games(self, system):
+        with self.lock:
+            hit = self.lists.get(system)
+        return hit[1] if hit else None
+
+
+# ============================================================ covers
+
+
+class Covers:
+    """Cover thumbnails: fetched and scaled in threads, uploaded here."""
+
+    LIMIT = 120
+    MAX_BYTES = 6 << 20
+
+    def __init__(self, ren, box, limit=None):
+        self.ren, self.box = ren, box
+        if limit:
+            self.LIMIT = limit
+        self.lock = threading.Lock()
+        self.state = {}      # url -> "wait" | "none" | (tex, w, h)
+        self.done = []       # (url, surface) ready for upload
+        self.lru = []
+        self.slots = threading.Semaphore(2)
+
+    def busy(self):
+        with self.lock:
+            return bool(self.done) or "wait" in self.state.values()
+
+    def want(self, url):
+        if not url:
+            return
+        with self.lock:
+            if url in self.state:
+                return
+            self.state[url] = "wait"
+        threading.Thread(target=self._fetch, args=(url,), daemon=True).start()
+
+    def _fetch(self, url):
+        surf = None
+        with self.slots:
+            try:
+                with WEB.open(API + url, timeout=10) as r:
+                    raw = r.read(self.MAX_BYTES)
+                surf = self._scaled(raw)
+            except Exception:
+                surf = None
+        with self.lock:
+            if surf:
+                self.done.append((url, surf))
+            else:
+                self.state[url] = "none"
+
+    def _scaled(self, raw):
+        rw = rw_mem(raw, len(raw))
+        if not rw:
+            return None
+        src = img_load(rw, 1) if IMG is not None else load_bmp(rw, 1)
+        if not src:
+            return None
+        s = Surface.from_address(src)
+        out = None
+        if s.w > 0 and s.h > 0:
+            k = min(self.box / s.w, self.box / s.h)
+            out = surf_new(0, max(1, int(s.w * k)), max(1, int(s.h * k)),
+                           32, ARGB8888)
+            if out:
+                blit_scaled(src, None, out, None)
+        surf_free(src)
+        return out
+
+    def upload(self, most=2):
+        for _ in range(most):
+            with self.lock:
+                if not self.done:
+                    return
+                url, surf = self.done.pop(0)
+            s = Surface.from_address(surf)
+            w, h = s.w, s.h
+            t = tex_from_surface(self.ren, surf)
+            surf_free(surf)
+            with self.lock:
+                self.state[url] = (t, w, h) if t else "none"
+                if not t:
+                    continue
+                self.lru.append(url)
+                while len(self.lru) > self.LIMIT:
+                    old = self.state.pop(self.lru.pop(0), None)
+                    if isinstance(old, tuple):
+                        tex_free(old[0])
+
+    def get(self, url):
+        with self.lock:
+            e = self.state.get(url)
+        return e if isinstance(e, tuple) else None
+
+
+# ========================================================== pictures
+
+
+def art_dir():
+    for d in (os.environ.get("DUO_ART", ""),
+              "/usr/share/themes/es-theme-duo/_art",
+              os.path.join(HERE, "..", "es-theme-duo", "_art")):
+        if d and os.path.isdir(os.path.join(d, "shelf")):
+            return d
+    return None
+
+
+class Pictures:
+    """Per-system backdrop and icon from the theme (needs SDL2_image)."""
+
+    def __init__(self, ren):
+        self.ren = ren
+        self.dir = art_dir() if IMG is not None else None
+        self.cache = {}
+
+    def _load(self, path):
+        if not os.path.exists(path):
+            return None
+        surf = img_load_file(path.encode())
+        if not surf:
+            return None
+        s = Surface.from_address(surf)
+        w, h = s.w, s.h
+        t = tex_from_surface(self.ren, surf)
+        surf_free(surf)
+        return (t, w, h) if t else None
+
+    def get(self, kind, system):
+        if not self.dir:
+            return None
+        key = (kind, system)
+        if key not in self.cache:
+            if len(self.cache) > 16:
+                for e in self.cache.values():
+                    if e:
+                        tex_free(e[0])
+                self.cache.clear()
+            ext = ".jpg" if kind == "shelf" else ".png"
+            e = self._load(os.path.join(self.dir, kind, system + ext))
+            if e is None and kind == "shelf":
+                e = self._load(os.path.join(self.dir, kind, "_default.jpg"))
+            self.cache[key] = e
+        return self.cache[key]
+
+
+# ============================================================ collages
+
+
+COLLAGE = os.environ.get("DUO_COLLAGE", "/storage/.cache/duo-shelf/top")
+COL_W, COL_H = 1280, 720
+
+
+class Collages:
+    """Builds the top screen's per-system backgrounds from your covers.
+
+    For each system: a brick wall of its games' covers, with the
+    theme's own background laid over it half see-through. Saved as
+    COLLAGE/<system>.jpg, which the theme shows instead of the plain
+    background (EmulationStation picks new ones up when it restarts).
+    Works slowly in the background and pauses while a game runs.
+    """
+
+    ROWS = 3
+    MAX = 30
+
+    def __init__(self, shelf):
+        self.shelf = shelf
+        self.ok = bool(COLLAGE) and IMG is not None and img_save_jpg
+        if self.ok:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        time.sleep(20)  # let ES and the shelf settle first
+        while True:
+            try:
+                os.makedirs(COLLAGE, exist_ok=True)
+                for name in sorted(fetch_system_names()):
+                    self._wait_idle()
+                    self._system(name)
+            except Exception as e:  # ES restarting, disk full, ...
+                sys.stderr.write("duo-shelf: collage: %s\n" % e)
+            time.sleep(600)
+
+    def _wait_idle(self):
+        while self.shelf.hidden:
+            time.sleep(5)
+        time.sleep(1)
+
+    def _system(self, name):
+        games = [g for g in fetch_games(name) if g.art]
+        out = os.path.join(COLLAGE, name + ".jpg")
+        stamp = os.path.join(COLLAGE, name + ".stamp")
+        key = "%d:%s" % (len(games), games[0].art if games else "")
+        try:
+            with open(stamp) as f:
+                if f.read() == key and os.path.exists(out):
+                    return
+        except OSError:
+            pass
+        if len(games) < 4:
+            return
+        step = max(1, len(games) // self.MAX)
+        picks = games[::step][:self.MAX]
+        surf = self._build(name, picks)
+        if not surf:
+            return
+        tmp = out + ".tmp"
+        ok = img_save_jpg(surf, tmp.encode(), 85) == 0
+        surf_free(surf)
+        if ok:
+            os.replace(tmp, out)
+            with open(stamp, "w") as f:
+                f.write(key)
+
+    def _load_cover(self, url):
+        try:
+            with WEB.open(API + url, timeout=10) as r:
+                raw = r.read(Covers.MAX_BYTES)
+        except Exception:
+            return None
+        rw = rw_mem(raw, len(raw))
+        src = img_load(rw, 1) if rw else None
+        if not src:
+            return None
+        conv = surf_convert(src, ARGB8888, 0)
+        surf_free(src)
+        return conv or None
+
+    def _build(self, name, games):
+        canvas = surf_new(0, COL_W, COL_H, 32, ARGB8888)
+        if not canvas:
+            return None
+        surf_fill(canvas, None, 0xFF0C0E16)
+        ch = COL_H // self.ROWS + 1
+        cw = int(ch * 0.74)
+        k = 0
+        for row in range(self.ROWS):
+            x = -(cw // 2) if row % 2 else 0
+            while x < COL_W:
+                g = games[k % len(games)]
+                k += 1
+                src = self._load_cover(g.art)
+                if src:
+                    s = Surface.from_address(src)
+                    # crop to the cell's shape, then scale into it
+                    want = cw / ch
+                    if s.w / max(s.h, 1) > want:
+                        w = int(s.h * want)
+                        crop = Rect((s.w - w) // 2, 0, w, s.h)
+                    else:
+                        h = int(s.w / want)
+                        crop = Rect(0, (s.h - h) // 2, s.w, h)
+                    blit_scaled(src, ctypes.byref(crop), canvas,
+                                ctypes.byref(Rect(x + 3, row * ch + 3,
+                                                  cw - 6, ch - 6)))
+                    surf_free(src)
+                x += cw
+                time.sleep(0.02)
+        d = art_dir()
+        base = None
+        for p in ((os.path.join(d, "bg", name + ".jpg"),
+                   os.path.join(d, "bg", "_default.jpg")) if d else ()):
+            if os.path.exists(p):
+                base = img_load_file(p.encode())
+                if base:
+                    break
+        if base:
+            surf_blend(base, 1)
+            surf_alpha(base, 180)
+            blit_scaled(base, None, canvas, None)
+            surf_free(base)
+        return canvas
+
+
+# ============================================================ gamepad
+
+
+class Gamepad:
+    """Reads the pad from evdev, so it works without window focus."""
+
+    EV_KEY, EV_ABS = 1, 3
+    DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT = 0x220, 0x221, 0x222, 0x223
+    HAT_X, HAT_Y = 0x10, 0x11
+    L1, R1 = 0x136, 0x137
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.queue = []
+        self.stick = 0.0
+        self.ok_key = int(os.environ.get("DUO_OK", "0x130"), 0)
+        self.axis = int(os.environ.get("DUO_STICK", "4"), 0)
+        self.lo, self.hi = -32767, 32767
+        threading.Thread(target=self._run, daemon=True).start()
+
+    EVIOCGNAME = 0x81004506          # name, 256 bytes
+    EVIOCGBIT_KEY = 0x80604521       # EV_KEY bits, 96 bytes
+    EVIOCGRAB = 0x40044590
+    BTN_SOUTH = 0x130
+
+    @classmethod
+    def _probe(cls, node):
+        """(score, name) for a readable gamepad node, else None.
+
+        Skips devices someone else has grabbed: InputPlumber grabs the
+        real "RetroidPocket Gamepad" and re-sends its input through a
+        virtual pad, so only the virtual one delivers anything.
+        """
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            try:
+                name = fcntl.ioctl(fd, cls.EVIOCGNAME, bytes(256))
+                name = name.split(b"\0", 1)[0].decode("utf-8", "replace")
+                bits = fcntl.ioctl(fd, cls.EVIOCGBIT_KEY, bytes(96))
+            except OSError:
+                return None
+            if not bits[cls.BTN_SOUTH // 8] & (1 << (cls.BTN_SOUTH % 8)):
+                return None                      # not a gamepad
+            try:
+                fcntl.ioctl(fd, cls.EVIOCGRAB, 1)
+                fcntl.ioctl(fd, cls.EVIOCGRAB, 0)
+            except OSError:
+                return None                      # grabbed by someone else
+            low = name.lower()
+            score = 1
+            if "inputplumber" in low or "x-box" in low or "xbox" in low:
+                score = 3
+            elif "gamepad" in low or "pad" in low or "controller" in low:
+                score = 2
+            return score, name
+        finally:
+            os.close(fd)
+
+    def _node(self):
+        if os.environ.get("DUO_PAD"):
+            return os.environ["DUO_PAD"]
+        best = None
+        for node in sorted(glob.glob("/dev/input/event*")):
+            r = self._probe(node)
+            if r and (best is None or r[0] > best[0]):
+                best = (r[0], node, r[1])
+        if best:
+            sys.stderr.write("duo-shelf: gamepad %s (%s)\n"
+                             % (best[1], best[2]))
+            return best[1]
+        return None
+
+    def _run(self):
+        while True:
+            node = self._node()
+            if node:
+                try:
+                    self._read(node)
+                except OSError:
+                    pass
+            time.sleep(2)
+
+    def _read(self, node):
+        import select
+        fd = os.open(node, os.O_RDONLY)
+        try:
+            try:  # EVIOCGABS(axis): value, min, max, ...
+                info = fcntl.ioctl(fd, 0x80184540 + self.axis, bytes(24))
+                _, lo, hi = struct.unpack("<3i", info[:12])
+                if hi > lo:
+                    self.lo, self.hi = lo, hi
+            except OSError:
+                pass
+            checked = time.time()
+            while True:
+                ready, _, _ = select.select([fd], [], [], 3.0)
+                if time.time() - checked > 3.0 and not os.environ.get(
+                        "DUO_PAD"):
+                    checked = time.time()
+                    try:  # grabbed meanwhile (InputPlumber started)?
+                        fcntl.ioctl(fd, self.EVIOCGRAB, 1)
+                        fcntl.ioctl(fd, self.EVIOCGRAB, 0)
+                    except OSError:
+                        return                   # go and find the new pad
+                if not ready:
+                    continue
+                chunk = os.read(fd, 24 * 32)
+                if not chunk:
+                    return
+                for o in range(0, len(chunk) - 23, 24):
+                    _, _, kind, code, value = struct.unpack_from(
+                        "<qqHHi", chunk, o)
+                    self._event(kind, code, value)
+        finally:
+            os.close(fd)
+
+    def _event(self, kind, code, value):
+        if DEBUG and kind in (self.EV_KEY, self.EV_ABS):
+            sys.stderr.write("pad %d 0x%x %d\n" % (kind, code, value))
+        act = None
+        if kind == self.EV_ABS and code == self.axis:
+            mid = (self.lo + self.hi) / 2.0
+            f = (value - mid) / ((self.hi - self.lo) / 2.0)
+            self.stick = 0.0 if abs(f) < 0.18 else max(-1.0, min(1.0, f))
+            return
+        code = {0x67: self.DPAD_UP, 0x6c: self.DPAD_DOWN,   # KEY_UP/DOWN
+                0x69: self.DPAD_LEFT, 0x6a: self.DPAD_RIGHT}.get(
+                    code, code) if kind == self.EV_KEY else code
+        if kind == self.EV_KEY and code in (self.DPAD_UP, self.DPAD_DOWN):
+            if value != 2:  # ignore autorepeat, we repeat ourselves
+                act = ("move", (-1 if code == self.DPAD_UP else 1)
+                       if value else 0)
+        elif kind == self.EV_ABS and code == self.HAT_Y:
+            act = ("move", max(-1, min(1, value)))
+        elif kind == self.EV_KEY and code in (self.DPAD_LEFT, self.DPAD_RIGHT):
+            if value != 2:
+                act = ("hmove", (-1 if code == self.DPAD_LEFT else 1)
+                       if value else 0)
+        elif kind == self.EV_ABS and code == self.HAT_X:
+            act = ("hmove", max(-1, min(1, value)))
+        if kind == self.EV_KEY and value in (0, 1) and act is None:
+            with self.lock:  # every button, for the keyboard
+                self.queue.append(("btn", code, value))
+        if act is None and kind == self.EV_KEY and value == 1:
+            if code == self.ok_key:
+                act = ("start",)
+            elif code in (self.L1, self.R1):
+                act = ("page", -1 if code == self.L1 else 1)
+        if act:
+            with self.lock:
+                self.queue.append(act)
+
+    def take(self):
+        with self.lock:
+            out, self.queue = self.queue, []
+        return out
+
+
+# =========================================================== keyboard
+
+
+KB_STATE = RUN + "/keyboard"
+KB_FIFO = RUN + "/keys"
+BTN_START, BTN_SELECT, BTN_L1 = 0x13b, 0x13a, 0x136
+
+
+def K(label, act=None, w=1.0):
+    return (label, act if act is not None else "t:" + label, w)
+
+
+def plain(chars):
+    return [K(c) for c in chars]
+
+
+BOTTOM = [K("Cancel", "cancel", 1.7), K("?123", "layer", 1.4),
+          K("space", "space", 3.6), K(".", "t:.", 1.0),
+          K("Show", "reveal", 1.4), K("OK", "ok", 1.9)]
+LETTERS = [plain("1234567890"), plain("qwertyuiop"), plain("asdfghjkl'"),
+           [K("\u21e7", "shift", 1.5)] + plain("zxcvbnm") +
+           [K("\u232b", "back", 1.5)], BOTTOM]
+SYMBOLS = [plain("1234567890"), plain("!@#$%^&*()"), plain("-_=+[]{};:"),
+           [K("\u21e7", "shift", 1.5)] + plain(',"/\\|~<>?') +
+           [K("\u232b", "back", 1.5)], BOTTOM]
+
+
+class Keyboard:
+    """The bottom-screen keyboard for ES text boxes."""
+
+    REPEAT_DELAY, REPEAT_EVERY = 0.38, 0.07
+
+    def __init__(self):
+        self.state = None
+        self.mtime = 0
+        self.symbols = False
+        self.shift = 0          # 0 off, 1 next letter, 2 caps lock
+        self.shift_t = 0.0
+        self.cur = (1, 0)
+        self.down = None        # key index under the finger
+        self.flash = (None, 0.0)
+        self.hold = None        # ("move", dx, dy) or ("back",)
+        self.hold_t = 0.0
+        self.keys_ok = int(os.environ.get("DUO_OK", "0x130"), 0)
+        self.keys_b = int(os.environ.get("DUO_BACK", "0x131"), 0)
+        self.keys_x = int(os.environ.get("DUO_X", "0x133"), 0)
+        self.keys_y = int(os.environ.get("DUO_Y", "0x134"), 0)
+
+    # ---------------------------------------------- state
+
+    @property
+    def open(self):
+        return self.state is not None
+
+    def poll(self):
+        try:
+            st = os.stat(KB_STATE)
+        except OSError:
+            self._close()
+            return
+        if st.st_mtime_ns == self.mtime and self.state is not None:
+            return
+        try:
+            with open(KB_STATE, encoding="utf-8") as f:
+                data = json.load(f)
+            os.kill(int(data.get("pid", 0)), 0)
+        except PermissionError:
+            pass
+        except (OSError, ValueError):
+            self._close()
+            return
+        if self.state is None:  # just opened
+            self.symbols, self.shift, self.cur = False, 0, (1, 0)
+        self.state = data
+        self.mtime = st.st_mtime_ns
+
+    def _close(self):
+        self.state = None
+        self.mtime = 0
+        self.down = self.hold = None
+
+    def send(self, line):
+        try:
+            fd = os.open(KB_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return
+        try:
+            os.write(fd, (line + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    # ---------------------------------------------- layout
+
+    def rows(self):
+        rows = SYMBOLS if self.symbols else LETTERS
+        if not (self.state or {}).get("secret"):
+            rows = rows[:4] + [[k for k in rows[4] if k[1] != "reveal"]]
+        return rows
+
+    def label(self, key):
+        label, act, _ = key
+        if act == "layer":
+            return "ABC" if self.symbols else "?123"
+        if act == "reveal":
+            return "Hide" if (self.state or {}).get("reveal") else "Show"
+        if act == "shift" and self.shift == 2:
+            return "\u21ea"
+        if act.startswith("t:") and self.shift and label.isalpha():
+            return label.upper()
+        return label
+
+    def geometry(self, L):
+        """[(row, col, key, Rect)] for the current layout."""
+        u = L.u
+        top = L.head + int(2.5 * u)
+        gap = max(3, int(1.1 * u))
+        side = int(2.2 * u)
+        rows = self.rows()
+        rh = (L.H - top - int(1.8 * u)) // len(rows)
+        out = []
+        for r, row in enumerate(rows):
+            total = sum(k[2] for k in row)
+            x = float(side)
+            unit = (L.W - 2 * side) / total
+            for c, k in enumerate(row):
+                w = unit * k[2]
+                out.append((r, c, k, Rect(int(x + gap / 2), top + r * rh +
+                                          gap // 2, int(w - gap),
+                                          rh - gap)))
+                x += w
+        return out
+
+    def key_at(self, x, y, L):
+        for r, c, k, rc in self.geometry(L):
+            if rc.x <= x < rc.x + rc.w and rc.y <= y < rc.y + rc.h:
+                return (r, c)
+        return None
+
+    def key(self, rc, L):
+        rows = self.rows()
+        r = min(rc[0], len(rows) - 1)
+        c = min(rc[1], len(rows[r]) - 1)
+        return rows[r][c]
+
+    # ---------------------------------------------- actions
+
+    def press(self, rc, L, now):
+        self.cur = rc
+        self.flash = (rc, now)
+        self.do(self.key(rc, L)[1], now)
+
+    def do(self, act, now):
+        if act.startswith("t:"):
+            ch = act[2:]
+            if self.shift and ch.isalpha():
+                ch = ch.upper()
+                if self.shift == 1:
+                    self.shift = 0
+            self.send("t " + ch)
+        elif act == "space":
+            self.send("t  ")
+        elif act == "back":
+            self.send("b")
+        elif act == "shift":
+            if self.shift == 1 and now - self.shift_t < 0.45:
+                self.shift = 2
+            else:
+                self.shift = 0 if self.shift else 1
+            self.shift_t = now
+        elif act == "layer":
+            self.symbols = not self.symbols
+            self.shift = 0
+        elif act == "reveal":
+            self.send("reveal %d" % (0 if self.state.get("reveal") else 1))
+        elif act in ("ok", "cancel"):
+            self.send(act)
+
+    def move(self, dx, dy, L):
+        rows = self.rows()
+        r, c = self.cur
+        r = min(r, len(rows) - 1)
+        c = min(c, len(rows[r]) - 1)
+        if dx:
+            c = (c + dx) % len(rows[r])
+        if dy:
+            geo = {(gr, gc): rc for gr, gc, _, rc in self.geometry(L)}
+            cx = geo[(r, c)].x + geo[(r, c)].w / 2
+            r = (r + dy) % len(rows)
+            c = min(range(len(rows[r])), key=lambda i: abs(
+                geo[(r, i)].x + geo[(r, i)].w / 2 - cx))
+        self.cur = (r, c)
+
+    # ---------------------------------------------- input
+
+    def touch(self, kind, x, y, L, now):
+        if kind in (EV_FDOWN, EV_MDOWN):
+            self.down = self.key_at(x, y, L)
+            if self.down and self.key(self.down, L)[1] == "back":
+                self.hold, self.hold_t = ("back",), now
+        elif kind in (EV_FUP, EV_MUP):
+            rc = self.key_at(x, y, L)
+            if self.hold == ("back",):
+                self.hold = None
+                if rc == self.down:  # a short tap still deletes once
+                    self.press(rc, L, now)
+            elif rc is not None and rc == self.down:
+                self.press(rc, L, now)
+            self.down = None
+
+    def pad(self, acts, L, now):
+        for act in acts:
+            if act[0] in ("move", "hmove"):
+                d = act[1]
+                if not d:
+                    self.hold = None
+                    continue
+                dx, dy = (d, 0) if act[0] == "hmove" else (0, d)
+                self.move(dx, dy, L)
+                self.hold, self.hold_t = ("move", dx, dy), now
+            elif act[0] == "btn":
+                code, value = act[1], act[2]
+                if code == self.keys_b:
+                    if value:
+                        self.do("back", now)
+                        self.hold, self.hold_t = ("back",), now
+                    elif self.hold == ("back",):
+                        self.hold = None
+                elif not value:
+                    continue
+                elif code == self.keys_ok:
+                    self.press(self.cur, L, now)
+                elif code == self.keys_x:
+                    self.do("space", now)
+                elif code == self.keys_y:
+                    self.do("shift", now)
+                elif code == BTN_L1:
+                    self.do("layer", now)
+                elif code == BTN_START:
+                    self.do("ok", now)
+                elif code == BTN_SELECT:
+                    self.do("cancel", now)
+        if self.hold and now - self.hold_t > self.REPEAT_DELAY:
+            self.hold_t = now - self.REPEAT_DELAY + self.REPEAT_EVERY
+            if self.hold[0] == "move":
+                self.move(self.hold[1], self.hold[2], L)
+            else:
+                self.send("b")
+
+    @property
+    def busy(self):
+        return self.flash[0] is not None or self.hold is not None
+
+    # ---------------------------------------------- drawing
+
+    def draw(self, ren, txt, L, top, now):
+        u = L.u
+        fill(ren, (0, 0, 0, 110), 0, 0, L.W, L.H)
+        fill(ren, (0, 0, 0, 80), 0, 0, L.W, L.head)
+        fill(ren, (255, 255, 255, 40), 0, L.head - 1, L.W, 1)
+        st = self.state or {}
+        size = int(L.head * 0.30)
+        n = int(st.get("length", 0))
+        right = "%d character%s" % (n, "" if n == 1 else "s")
+        rw = txt.width(right, "Medium", int(size * 0.75))
+        txt.draw(st.get("title", "") or "Type", "SemiBold", size, WHITE,
+                 L.list_x + int(0.6 * u), (L.head - int(size * 1.2)) // 2,
+                 L.W - rw - int(9 * u))
+        txt.draw(right, "Medium", int(size * 0.75), (230, 232, 240),
+                 L.W - rw - int(3 * u),
+                 (L.head - int(size * 0.75 * 1.2)) // 2, alpha=200)
+        if self.flash[0] is not None and now - self.flash[1] > 0.18:
+            self.flash = (None, 0.0)
+        accent = mix(top, WHITE, 0.25)
+        for r, c, k, rc in self.geometry(L):
+            act = k[1]
+            special = not act.startswith("t:")
+            on = (act == "shift" and self.shift) or \
+                 (act == "layer" and self.symbols) or \
+                 (act == "reveal" and st.get("reveal"))
+            if act == "ok":
+                col = accent + (255,)
+            elif on:
+                col = mix(top, WHITE, 0.55) + (255,)
+            elif special:
+                col = (255, 255, 255, 34)
+            else:
+                col = (255, 255, 255, 62)
+            if self.flash[0] == (r, c) or self.down == (r, c):
+                col = (255, 255, 255, 230)
+            rounded(ren, col, rc.x, rc.y, rc.w, rc.h, int(1.2 * u))
+            if (r, c) == self.cur:  # pad selector: a ring
+                ring = max(3, int(0.6 * u))
+                rounded(ren, WHITE + (255,), rc.x - ring, rc.y - ring,
+                        rc.w + 2 * ring, ring, ring // 2)
+                rounded(ren, WHITE + (255,), rc.x - ring, rc.y + rc.h,
+                        rc.w + 2 * ring, ring, ring // 2)
+                fill(ren, WHITE, rc.x - ring, rc.y, ring, rc.h)
+                fill(ren, WHITE, rc.x + rc.w, rc.y, ring, rc.h)
+            label = self.label(k)
+            dark = act == "ok" or on or self.flash[0] == (r, c) or \
+                self.down == (r, c)
+            px = int(rc.h * (0.40 if len(label) == 1 else 0.30))
+            txt.draw(label, "SemiBold", px, INK if dark else WHITE,
+                     rc.x, rc.y + (rc.h - int(px * 1.2)) // 2, rc.w,
+                     align="center")
+
+
+# ============================================================ layout
+
+
+class Layout:
+    """All sizes, from the bottom screen's pixel size."""
+
+    def __init__(self, W, H):
+        self.W, self.H = W, H
+        u = H / 100.0
+        self.u = u
+        self.head = int(13 * u)
+        self.rail = max(int(W * 0.11), int(10 * u))
+        self.list_x = int(2.2 * u)
+        self.list_w = W - self.rail - self.list_x - int(1.2 * u)
+        self.top = self.head + int(1.4 * u)
+        self.view = H - self.top
+        self.row = int(15.5 * u)
+        self.gap = max(2, int(1.0 * u))
+        self.cover = self.row - self.gap - int(2.4 * u)
+        self.radius = int(1.6 * u)
+        # rail: up button, track, down button
+        self.btn = int(min(self.rail - 2 * u, 18 * u))
+        rx = W - self.rail
+        self.rail_x = rx
+        self.up = Rect(int(rx + (self.rail - self.btn) / 2),
+                       int(self.top), self.btn, self.btn)
+        self.down = Rect(self.up.x, int(H - self.btn - 1.4 * u),
+                         self.btn, self.btn)
+        self.track_y = self.up.y + self.btn + int(2.4 * u)
+        self.track_h = self.down.y - int(2.4 * u) - self.track_y
+        self.track_x = int(rx + self.rail / 2)
+
+    def row_at(self, y, off, n):
+        if y < self.top:
+            return -1
+        i = int((y - self.top + off) // self.row)
+        return i if 0 <= i < n else -1
+
+    def hit(self, x, y):
+        """'up', 'down', 'track', 'list' or None."""
+        if x >= self.rail_x:
+            for name, r in (("up", self.up), ("down", self.down)):
+                pad = int(2 * self.u)
+                if (r.x - pad <= x < r.x + r.w + pad and
+                        r.y - pad <= y < r.y + r.h + pad):
+                    return name
+            if self.track_y - self.u * 3 <= y <= (self.track_y +
+                                                 self.track_h + self.u * 3):
+                return "track"
+            return None
+        return "list" if y >= self.top else None
+
+
+# ========================================================= scrolling
+
+
+class Scroll:
+    """Finger scrolling with fling, plus eased moves to a target."""
+
+    TAP_MOVE = 14      # px a finger may wander and still be a tap
+    TAP_TIME = 0.5
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.off = 0.0
+        self.vel = 0.0
+        self.goal = None
+        self.down = False
+        self.moved = 0.0
+        self.t_down = self.t_last = 0.0
+        self.y_last = 0.0
+
+    def press(self, y, now):
+        self.down, self.moved, self.vel, self.goal = True, 0.0, 0.0, None
+        self.y_down = y
+        self.long_done = False
+        self.t_down = self.t_last = now
+        self.y_last = y
+
+    def drag(self, y, now):
+        if not self.down:
+            return
+        dy = y - self.y_last
+        self.y_last = y
+        self.moved += abs(dy)
+        self.off -= dy
+        dt = max(now - self.t_last, 1e-3)
+        self.t_last = now
+        self.vel = 0.7 * self.vel + 0.3 * (-dy / dt)
+
+    def long_press(self, now):
+        """y of a finger held still for a while (once), else None."""
+        if (self.down and not self.long_done and
+                self.moved < self.TAP_MOVE and now - self.t_down > 0.6):
+            self.long_done = True
+            return self.y_down
+        return None
+
+    def release(self, now):
+        """True if the touch was a tap."""
+        if not self.down:
+            return False
+        self.down = False
+        if self.long_done:
+            return False
+        tap = self.moved < self.TAP_MOVE and now - self.t_down < self.TAP_TIME
+        if tap:
+            self.vel = 0.0
+        return tap
+
+    def aim(self, off):
+        self.goal, self.vel = float(off), 0.0
+
+    def step(self, dt, top):
+        top = max(top, 0.0)
+        if self.down:
+            pass
+        elif self.goal is not None:
+            self.goal = min(max(self.goal, 0.0), top)
+            d = self.goal - self.off
+            self.off += d * min(1.0, dt * 14)
+            if abs(d) < 0.8:
+                self.off, self.goal = self.goal, None
+        elif self.vel:
+            self.off += self.vel * dt
+            self.vel *= 0.03 ** dt
+            if abs(self.vel) < 10:
+                self.vel = 0.0
+        self.off = min(max(self.off, 0.0), top)
+
+    @property
+    def moving(self):
+        return self.down or bool(self.vel) or self.goal is not None
+
+
+def bring_into_view(sc, i, L):
+    cur = sc.off if sc.goal is None else sc.goal
+    y = i * L.row
+    if y < cur:
+        sc.aim(y)
+    elif y + L.row > cur + L.view:
+        sc.aim(y + L.row - L.view)
+
+
+# ============================================================ drawing
+
+
+WHITE = (255, 255, 255)
+INK = (14, 16, 24)
+
+
+def draw_backdrop(ren, L, top, bot):
+    bands = 40
+    for k in range(bands):
+        f = k / (bands - 1)
+        f = f * f * (3 - 2 * f)
+        y0 = L.H * k // bands
+        fill(ren, mix(mix(top, bot, 0.35), bot, f), 0, y0, L.W,
+             L.H * (k + 1) // bands - y0 + 1)
+
+
+def draw_header(ren, txt, L, top, label, title, sel, n, icon=None,
+                shot=None):
+    u = L.u
+    fill(ren, (0, 0, 0, 70), 0, 0, L.W, L.head)
+    fill(ren, (255, 255, 255, 40), 0, L.head - 1, L.W, 1)
+    x = L.list_x + int(0.6 * u)
+    if icon:
+        t, iw, ih = icon
+        s = int(L.head * 0.86)
+        render_copy(ren, t, None, ctypes.byref(Rect(
+            x, (L.head - s) // 2, s, s)))
+        x += s + int(1.4 * u)
+    size = int(L.head * 0.30)
+    if label:
+        pw = txt.width(label, "Bold", int(size * 0.72)) + int(3.2 * u)
+        ph = int(L.head * 0.46)
+        py = (L.head - ph) // 2
+        rounded(ren, mix(top, WHITE, 0.25), x, py, pw, ph, ph // 2)
+        txt.draw(label, "Bold", int(size * 0.72), INK,
+                 x, py + (ph - int(size * 0.72 * 1.2)) // 2 + 1, pw,
+                 align="center")
+        x += pw + int(2.2 * u)
+    right = "%d / %d" % (sel + 1, n) if n else ""
+    rw = txt.width(right, "Medium", int(size * 0.78)) if right else 0
+    if shot:  # the selected game's screenshot, left of the counter
+        t, sw, sh = shot
+        bh = int(L.head * 0.78)
+        bw = int(bh * sw / max(sh, 1))
+        sx = L.W - rw - int(5 * u) - bw
+        sy = (L.head - bh) // 2
+        rounded(ren, (0, 0, 0, 120), sx - 3, sy - 3, bw + 6, bh + 6, 6)
+        render_copy(ren, t, None, ctypes.byref(Rect(sx, sy, bw, bh)))
+        rw += bw + int(2 * u)
+    txt.draw(title, "SemiBold", size, WHITE,
+             x, (L.head - int(size * 1.2)) // 2,
+             L.W - x - rw - int(4 * u))
+    if right:
+        txt.draw(right, "Medium", int(size * 0.78), (230, 232, 240),
+                 L.W - rw - int(3 * u),
+                 (L.head - int(size * 0.78 * 1.2)) // 2, alpha=200)
+
+
+def draw_feature(ren, L, art):
+    """The selected game's cover, big and faded, behind the list."""
+    if not art:
+        return
+    t, w, h = art
+    k = min(L.view * 0.96 / h, L.rail_x * 0.62 / w)
+    dw, dh = int(w * k), int(h * k)
+    x = L.rail_x - dw - int(1.5 * L.u)
+    y = L.top + (L.view - dh) // 2
+    tex_alpha(t, 105)
+    render_copy(ren, t, None, ctypes.byref(Rect(x, y, dw, dh)))
+    tex_alpha(t, 255)
+
+
+def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now):
+    u = L.u
+    clip_rect(ren, ctypes.byref(Rect(0, L.top, L.rail_x, L.view)))
+    first = max(0, int(sc.off // L.row))
+    last = min(len(games) - 1, int((sc.off + L.view) // L.row))
+    for i in range(max(0, first - 4), min(len(games), last + 5)):
+        covers.want(games[i].art)
+    accent = mix(top, WHITE, 0.15)
+    name_px = int(L.row * 0.235)
+    info_px = int(L.row * 0.165)
+    for i in range(first, last + 1):
+        g = games[i]
+        y = L.top + i * L.row - int(sc.off)
+        h = L.row - L.gap
+        x, w = L.list_x, L.list_w
+        if i == sel:
+            rounded(ren, accent + (235,), x, y, w, h, L.radius)
+            fill(ren, WHITE, x + int(0.9 * u), y + h // 4,
+                 max(3, int(0.7 * u)), h // 2)
+        else:
+            rounded(ren, (0, 0, 0, 64 if i % 2 else 92), x, y, w, h,
+                    L.radius)
+        if i == flash[0]:
+            k = max(0.0, 1.0 - (now - flash[1]) / 0.6)
+            rounded(ren, (255, 255, 255, int(170 * k)), x, y, w, h,
+                    L.radius)
+        cx = x + int(2.6 * u)
+        cy = y + (h - L.cover) // 2
+        rounded(ren, (0, 0, 0, 90), cx, cy, L.cover, L.cover,
+                L.radius // 2)
+        e = covers.get(g.art) if g.art else None
+        if e:
+            t, tw, th = e
+            render_copy(ren, t, None, ctypes.byref(Rect(
+                cx + (L.cover - tw) // 2, cy + (L.cover - th) // 2, tw, th)))
+        else:
+            txt.draw(g.name[:1].upper(), "Bold", int(L.cover * 0.45),
+                     WHITE, cx, cy + int(L.cover * 0.22), L.cover,
+                     align="center", alpha=120)
+        tx = cx + L.cover + int(2.6 * u)
+        tw_max = x + w - tx - int(2.2 * u)
+        on = i == sel
+        fg = INK if on else WHITE
+        sub = (40, 44, 60) if on else (205, 210, 225)
+        weight = "Bold" if on else "SemiBold"
+        if g.info:
+            txt.draw(g.name, weight, name_px, fg, tx,
+                     y + h // 2 - int(name_px * 1.25), tw_max)
+            txt.draw(g.info, "Medium", info_px, sub, tx,
+                     y + h // 2 + int(info_px * 0.15), tw_max,
+                     alpha=255 if on else 200)
+        else:
+            txt.draw(g.name, weight, name_px, fg, tx,
+                     y + (h - int(name_px * 1.2)) // 2, tw_max)
+    clip_rect(ren, None)
+
+
+def draw_rail(ren, txt, L, sc, games, sel, pressed, top):
+    u = L.u
+    fill(ren, (0, 0, 0, 55), L.rail_x, L.head, L.rail, L.H - L.head)
+    for name, r in (("up", L.up), ("down", L.down)):
+        col = mix(top, WHITE, 0.3) + (255,) if pressed == name \
+            else (255, 255, 255, 34)
+        rounded(ren, col, r.x, r.y, r.w, r.h, r.w // 4)
+        triangle(ren, INK if pressed == name else WHITE,
+                 r.x + r.w // 2, r.y + r.h // 2, int(r.w * 0.42),
+                 name == "up")
+    n = len(games) if games else 0
+    tw = max(4, int(0.8 * u))
+    fill(ren, (255, 255, 255, 40), L.track_x - tw // 2, L.track_y,
+         tw, L.track_h)
+    if not n:
+        return
+    total = n * L.row
+    if total <= L.view:
+        frac_h, frac_y = 1.0, 0.0
+    else:
+        frac_h = max(0.08, L.view / total)
+        frac_y = sc.off / (total - L.view)
+    th = int(L.track_h * frac_h)
+    ty = L.track_y + int((L.track_h - th) * frac_y)
+    knob = int(min(L.rail * 0.62, 9 * u))
+    rounded(ren, WHITE + (230,), L.track_x - tw, ty, tw * 2, th, tw)
+    # the letter of the selected game, on a knob that rides the track
+    letter = games[min(sel, n - 1)].name[:1].upper()
+    ky = min(max(ty + th // 2 - knob // 2, L.track_y),
+             L.track_y + L.track_h - knob)
+    rounded(ren, mix(top, WHITE, 0.25) + (255,),
+            L.track_x - knob // 2, ky, knob, knob, knob // 2)
+    px = int(knob * 0.52)
+    txt.draw(letter, "Bold", px, INK, L.track_x - knob // 2,
+             ky + (knob - int(px * 1.2)) // 2, knob, align="center")
+
+
+def draw_message(ren, txt, L, msg, sub="", icon=None):
+    size = int(L.u * 4.2)
+    if icon:
+        t, iw, ih = icon
+        s = int(L.H * 0.30)
+        render_copy(ren, t, None, ctypes.byref(Rect(
+            (L.rail_x - s) // 2, L.H // 2 - size - s - int(2 * L.u), s, s)))
+    txt.draw(msg, "SemiBold", size, WHITE, 0, L.H // 2 - size,
+             L.rail_x, align="center")
+    if sub:
+        txt.draw(sub, "Medium", int(size * 0.7), (220, 224, 235),
+                 0, L.H // 2 + int(size * 0.5), L.rail_x, align="center",
+                 alpha=180)
+
+
+# =============================================================== main
+
+
+def bottom_display():
+    for i in range(num_displays()):
+        r = Rect()
+        if display_bounds(i, ctypes.byref(r)) == 0 and r.h:
+            if abs(r.w / r.h - 4 / 3) < 0.2:
+                return i
+    return max(num_displays() - 1, 0)
+
+
+def read_system():
+    try:
+        with open(SYSTEM_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def touch_point(kind, raw, W, H):
+    """Pixel position of a finger or mouse event, or None."""
+    if kind in (EV_FDOWN, EV_FUP, EV_FMOTION):
+        return (struct.unpack_from("<f", raw, 24)[0] * W,
+                struct.unpack_from("<f", raw, 28)[0] * H)
+    if struct.unpack_from("<I", raw, 12)[0] == TOUCH_MOUSE_ID:
+        return None
+    if kind == EV_MOTION and not struct.unpack_from("<I", raw, 16)[0]:
+        return None
+    return (struct.unpack_from("<i", raw, 20)[0],
+            struct.unpack_from("<i", raw, 24)[0])
+
+
+def remove_active(*_):
+    try:
+        os.remove(ACTIVE_FILE)
+    except OSError:
+        pass
+
+
+class Shelf:
+    REPEAT_DELAY, REPEAT_EVERY = 0.34, 0.085
+
+    def __init__(self):
+        os.makedirs(RUN, exist_ok=True)
+        sdl_hint(b"SDL_TOUCH_MOUSE_EVENTS", b"0")
+        sdl_hint(b"SDL_RENDER_SCALE_QUALITY", b"1")
+        if sdl_init(INIT_VIDEO) != 0:
+            sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
+        disp = int(os.environ.get("DUO_DISPLAY", bottom_display()))
+        pos = WIN_POS_ON | disp
+        self.win = create_window(b"Duo Shelf", pos, pos, 640, 480, WIN_FLAGS)
+        if not self.win:
+            sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
+        self.ren = create_renderer(self.win, -1, 0)
+        if not self.ren:
+            sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
+        show_cursor(0)
+        blend_mode(self.ren, 1)
+        self.txt = Text(self.ren)
+        self.pics = Pictures(self.ren)
+        self.kb = Keyboard()
+        self.collages = None
+        self.pal = Palette()
+        self.lib = Library()
+        self.pad = Gamepad()
+        self.sc = Scroll()
+        self.covers = None
+        self.big = None
+        self.sel_since = 0.0
+        self.sel_seen = -1
+        self.system = ""
+        self.sel = 0
+        self.flash = (-1, 0.0)
+        self.pressed = None
+        self.dragging_track = False
+        self.hold = 0
+        self.hold_t = 0.0
+        self.hidden = False
+        self.last_poll = 0.0
+        self.last_frame = self.born = time.time()
+        self.shot_done = False
+        with open(ACTIVE_FILE, "w") as f:
+            f.write("%d\n" % os.getpid())
+        atexit.register(remove_active)
+        self.collages = Collages(self)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    # -------------------------------------------------- helpers
+
+    def games(self):
+        return (self.lib.games(self.system) or []) if self.system else []
+
+    def start(self, i):
+        g = self.games()
+        if 0 <= i < len(g):
+            self.sel = i
+            self.flash = (i, time.time())
+            threading.Thread(target=launch, args=(g[i].path,),
+                             daemon=True).start()
+
+    def options(self, i):
+        g = self.games()
+        if 0 <= i < len(g):
+            self.sel = i
+            threading.Thread(target=open_options, args=(g[i].path,),
+                             daemon=True).start()
+
+    def select(self, i, L):
+        n = len(self.games())
+        if n:
+            self.sel = min(max(i, 0), n - 1)
+            bring_into_view(self.sc, self.sel, L)
+
+    def per_page(self, L):
+        return max(1, L.view // L.row - 1)
+
+    def jump_track(self, y, L):
+        n = len(self.games())
+        if not n or L.track_h <= 0:
+            return
+        f = min(max((y - L.track_y) / L.track_h, 0.0), 1.0)
+        self.sel = min(int(f * n), n - 1)
+        self.sc.goal = None
+        self.sc.vel = 0.0
+        self.sc.off = max(0.0, self.sel * L.row - L.view / 2 + L.row / 2)
+
+    # -------------------------------------------------- input
+
+    def touch(self, kind, raw, L):
+        p = touch_point(kind, raw, L.W, L.H)
+        if p is None:
+            return
+        x, y = p
+        now = time.time()
+        if self.kb.open:
+            self.kb.touch(kind, x, y, L, now)
+            return
+        if os.path.exists(MENU_FILE):
+            return
+        if kind in (EV_FDOWN, EV_MDOWN):
+            where = L.hit(x, y)
+            if where in ("up", "down"):
+                self.pressed = where
+            elif where == "track":
+                self.dragging_track = True
+                self.jump_track(y, L)
+            elif where == "list":
+                self.sc.press(y, now)
+        elif kind in (EV_FMOTION, EV_MOTION):
+            if self.dragging_track:
+                self.jump_track(y, L)
+            elif not self.pressed:
+                self.sc.drag(y, now)
+        else:
+            if self.pressed:
+                if L.hit(x, y) == self.pressed:
+                    d = -1 if self.pressed == "up" else 1
+                    self.page(d, L)
+                self.pressed = None
+            elif self.dragging_track:
+                self.dragging_track = False
+            elif self.sc.release(now):
+                i = L.row_at(y, self.sc.off, len(self.games()))
+                if i >= 0:
+                    self.start(i)
+
+    def page(self, d, L):
+        n = len(self.games())
+        if not n:
+            return
+        step = self.per_page(L)
+        base = self.sc.off if self.sc.goal is None else self.sc.goal
+        self.sc.aim(base + d * step * L.row)
+        self.sel = min(max(self.sel + d * step, 0), n - 1)
+
+    def gamepad(self, L, now):
+        acts = self.pad.take()
+        if self.hidden:          # a game is running: the pad is its
+            self.hold = 0
+            return
+        if self.kb.open:
+            self.hold = 0
+            self.kb.pad(acts, L, now)
+            return
+        if os.path.exists(MENU_FILE):  # the top screen's menu has the pad
+            self.hold = 0
+            self.pressed = None
+            return
+        opt = int(os.environ.get("DUO_OPTIONS", "0x13a"), 0)
+        for act in acts:
+            if act[0] == "btn" and act[1] == opt and act[2] == 1:
+                self.options(self.sel)
+                continue
+            if act[0] in ("hmove", "btn"):
+                continue
+            if act[0] == "move":
+                self.hold = act[1]
+                if self.hold:
+                    self.select(self.sel + self.hold, L)
+                    self.hold_t = now
+            elif act[0] == "page":
+                self.page(act[1], L)
+            elif act[0] == "start":
+                self.start(min(self.sel, len(self.games()) - 1))
+        if self.hold and now - self.hold_t > self.REPEAT_DELAY:
+            self.hold_t = now - self.REPEAT_DELAY + self.REPEAT_EVERY
+            self.select(self.sel + self.hold, L)
+        n = len(self.games())
+        y = self.sc.long_press(now)
+        if y is not None:
+            i = L.row_at(y, self.sc.off, n)
+            if i >= 0:
+                self.flash = (i, now)
+                self.options(i)
+        if self.pad.stick and n:
+            dt = min(now - self.last_frame, 0.1)
+            self.sc.goal, self.sc.vel = None, 0.0
+            self.sc.off += self.pad.stick * L.row * 10 * dt
+            self.sc.off = min(max(self.sc.off, 0.0),
+                              max(n * L.row - L.view, 0))
+            mid = int((self.sc.off + L.view / 2) // L.row)
+            self.sel = min(max(mid, 0), n - 1)
+
+    # -------------------------------------------------- state
+
+    def poll(self, now):
+        if now - self.last_poll < 0.2:
+            return
+        self.last_poll = now
+        s = read_system()
+        if s != self.system:
+            self.system = s
+            self.sel = 0
+            self.sc.reset()
+        if self.system:
+            self.lib.request(self.system)
+        running = os.path.exists(GAME_FILE)
+        if running != self.hidden:
+            (hide_window if running else show_window)(self.win)
+            self.hidden = running
+
+    # -------------------------------------------------- frame
+
+    def frame(self, L, now):
+        self.kb.poll()
+        if self.kb.open:
+            top, bot, _ = self.pal.get(self.system)
+            back = self.pics.get("shelf", self.system or "_default")
+            if back:
+                render_copy(self.ren, back[0], None,
+                            ctypes.byref(Rect(0, 0, L.W, L.H)))
+            else:
+                draw_backdrop(self.ren, L, top, bot)
+            self.kb.draw(self.ren, self.txt, L, top, now)
+            self.screenshot(L, now)
+            present(self.ren)
+            return
+
+        if self.covers is None or self.covers.box != L.cover:
+            self.covers = Covers(self.ren, L.cover)
+        big_box = int(L.view * 0.96)
+        if self.big is None or self.big.box != big_box:
+            self.big = Covers(self.ren, big_box, limit=10)
+        self.covers.upload()
+        self.big.upload(1)
+        games = self.lib.games(self.system) if self.system else None
+        n = len(games) if games else 0
+        self.sc.step(now - self.last_frame, n * L.row - L.view)
+        if self.flash[0] >= 0 and now - self.flash[1] > 0.6:
+            self.flash = (-1, 0.0)
+
+        top, bot, label = self.pal.get(self.system)
+        back = self.pics.get("shelf", self.system or "_default")
+        if back:
+            render_copy(self.ren, back[0], None,
+                        ctypes.byref(Rect(0, 0, L.W, L.H)))
+        else:
+            draw_backdrop(self.ren, L, top, bot)
+        icon = self.pics.get("icon", self.system) if self.system else None
+        feature = shot = None
+        if games:
+            g = games[min(self.sel, n - 1)]
+            if self.sel != self.sel_seen:
+                self.sel_seen, self.sel_since = self.sel, now
+            if now - self.sel_since > 0.22:  # not while flicking past
+                self.big.want(g.art)
+                self.big.want(g.shot)
+            feature = self.big.get(g.art) if g.art else None
+            shot = self.big.get(g.shot) if g.shot else None
+        title = self.lib.names.get(self.system, self.system) or "Games"
+        draw_header(self.ren, self.txt, L, top, label, title,
+                    min(self.sel, max(n - 1, 0)), n, icon, shot)
+        if games:
+            draw_feature(self.ren, L, feature)
+            draw_rows(self.ren, self.txt, self.covers, L, self.sc, games,
+                      self.sel, self.flash, top, now)
+        elif not self.system:
+            draw_message(self.ren, self.txt, L, "Waiting for EmulationStation…")
+        elif self.lib.error and games is None:
+            draw_message(self.ren, self.txt, L,
+                         "Can't reach EmulationStation", self.lib.error, icon)
+        elif games is None:
+            draw_message(self.ren, self.txt, L, "Loading…", "", icon)
+        else:
+            draw_message(self.ren, self.txt, L, "No games here yet",
+                         "Add some to the roms folder", icon)
+        draw_rail(self.ren, self.txt, L, self.sc, games, self.sel,
+                  self.pressed, top)
+        if os.path.exists(MENU_FILE):
+            fill(self.ren, (0, 0, 0, 150), 0, 0, L.W, L.H)
+            draw_message(self.ren, self.txt, L, "Menu open on the top screen",
+                         "Press B there to close it")
+        self.screenshot(L, now)
+        present(self.ren)
+
+    def screenshot(self, L, now):
+        path = os.environ.get("DUO_SHOT")
+        if not path or self.shot_done or now - self.born < 4:
+            return
+        self.shot_done = True
+        surf = surf_new(0, L.W, L.H, 32, ARGB8888)
+        if not surf:
+            return
+        s = Surface.from_address(surf)
+        pixels = ctypes.c_void_p.from_address(surf + 32).value
+        pitch = ctypes.c_int.from_address(surf + 24).value
+        if read_pixels(self.ren, None, ARGB8888, pixels, pitch) == 0:
+            save_bmp(surf, rw_file(path.encode(), b"wb"), 1)
+        surf_free(surf)
+
+    def busy(self):
+        return bool(self.hold or self.pad.stick or self.sc.moving or
+                    self.kb.open or
+                    self.flash[0] >= 0 or self.pressed or
+                    (self.covers and self.covers.busy()) or
+                    (self.big and self.big.busy()))
+
+    def run(self):
+        ev = ctypes.create_string_buffer(64)
+        while True:
+            wait = 16 if self.busy() else 50
+            while wait_event(ev, wait):
+                wait = 0
+                kind = struct.unpack_from("<I", ev.raw, 0)[0]
+                if kind == EV_QUIT:
+                    return
+                if (kind == EV_KEYDOWN and
+                        struct.unpack_from("<i", ev.raw, 20)[0] == 27):
+                    return
+                if kind in TOUCH_EVENTS and not self.hidden:
+                    self.touch(kind, ev.raw, Layout(*size_of(self.ren)))
+            now = time.time()
+            self.poll(now)
+            L = Layout(*size_of(self.ren))
+            self.gamepad(L, now)
+            if not self.hidden:
+                self.frame(L, now)
+            self.last_frame = now
+
+
+if __name__ == "__main__":
+    try:
+        Shelf().run()
+    finally:
+        remove_active()
+        sdl_quit()
