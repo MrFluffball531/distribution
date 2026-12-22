@@ -20,6 +20,11 @@
  * tells sound.sh to skip the logo's part of the music. Every hop goes there
  * as a line through the pipe "hops".
  *
+ * With an update waiting, the same scene becomes the update screen: see
+ * update.c for where it gets its facts. If anything about it goes wrong it
+ * just ends, and the kernel puts the text console back, where init has been
+ * writing all along.
+ *
  * init moves /run, /storage and /proc under us and switches the root, so
  * everything needed later is opened as a directory before that.
  */
@@ -43,6 +48,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
 #include "scene.h"
+#include "update.h"
 
 #define HOLD_MAX 90             /* s; then the text console comes back */
 #define HOLD_MAX_FIRST 240      /* the first start also sets up the storage */
@@ -233,11 +239,10 @@ static int still_ours(int fd)
     return 0;
 }
 
-/* Text has to stay readable while updating or debugging the boot */
+/* Text has to stay readable while debugging the boot */
 static int want_console(void)
 {
     char cmd[4096] = " ";
-    glob_t g;
     int fd = open("/proc/cmdline", O_RDONLY);
     if (fd >= 0) {
         ssize_t n = read(fd, cmd + 1, sizeof(cmd) - 2);
@@ -246,14 +251,21 @@ static int want_console(void)
     }
     if (strstr(cmd, " nosplash") || strstr(cmd, " debugging") || strstr(cmd, " textmode") || strstr(cmd, " break="))
         return 1;
+    return 0;
+}
+
+/* The same test as check_update in init */
+static int update_waiting(void)
+{
+    glob_t g;
     static const char *const pending[] = { "/storage/.update/*.tar", "/storage/.update/*.img",
-        "/storage/.update/*.img.gz", "/storage/.update/SYSTEM" };
+        "/storage/.update/*.img.gz" };
     for (unsigned i = 0; i < sizeof(pending) / sizeof(*pending); i++)
         if (!glob(pending[i], 0, NULL, &g)) {
             globfree(&g);
             return 1;
         }
-    return 0;
+    return !access("/storage/.update/SYSTEM", F_OK) && !access("/storage/.update/KERNEL", F_OK);
 }
 
 /* rocknix.splash.style and .sound from the settings menu */
@@ -315,16 +327,62 @@ static int compositor_starting(int proc)
     return found;
 }
 
+/* Hand the display over without a gap */
+static void let_go(int fd, int run, float took)
+{
+    xioctl(fd, DRM_IOCTL_DROP_MASTER, NULL);
+    int f = openat(run, "free.tmp", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    if (f >= 0) {
+        if (took > 0) dprintf(f, "%.1f\n", took);
+        close(f);
+        renameat(run, "free.tmp", run, "free");
+    }
+}
+
+/* Runs until init restarts the device. After a failure the system starts
+ * normally, and then this ends like the boot splash does. */
+static int run_update(int fd, int run, int proc, Scene *s)
+{
+    Clock c = { 0, 0, -1, -1 };
+    float looked = 0;
+    if (nice(10) == -1) { /* fine either way */ }
+    now();
+    for (;;) {
+        c.t = c.logo = now();
+        if (update_poll(c.t)) return 1;
+        const Update *u = splash_update;
+        c.load = c.logo < SCENE_END ? -1 : u->pct;
+        /* the word lights up once more when all is well */
+        c.cue = u->state == UP_DONE && c.load >= 0 ? c.t - u->since : -1;
+        draw(s, &c);
+        if (flip(fd)) return 1;
+        if (!faccessat(run, "stop", F_OK, 0)) break;
+        if (c.t - looked > 0.1f) {
+            looked = c.t;
+            if (compositor_starting(proc)) break;
+        }
+        float left = c.t + 1.0f / style->load_fps - now();
+        if (left > 0) usleep((useconds_t)(1e6f * left));
+    }
+    let_go(fd, run, 0);
+    for (float end = now() + 30; now() < end && still_ours(fd);) usleep(100000);
+    return 0;
+}
+
 int main(void)
 {
     if (want_console()) return 0;
+    int update = update_waiting();
+    /* nobody to tell us how it goes */
+    if (update && access("/run/rocknix-splash/update", F_OK)) return 0;
 
     int first = access("/storage/.configured", F_OK) != 0 || access("/storage/.please_resize_me", F_OK) == 0;
     int hold = first ? HOLD_MAX_FIRST : HOLD_MAX;
     float expect = last_time(first);
     int sound;
     style = pick_style(&sound);
-    if (style == &style_plain) sound = 0;
+    if (style == &style_plain || update) sound = 0;
+    if (update) first = 0;
 
     int fd = open_card();
     if (fd < 0) {
@@ -346,6 +404,7 @@ int main(void)
     if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); if (nul > 2) close(nul); }
     if (chdir("/")) return 1;
 
+    if (update && update_begin(run, proc)) return 1;
     Scene *s = style->create(first);
     bottom = malloc(BOT_W * BOT_H * 4);
     if (!panel[0].conn) spare = malloc(TOP_NW * TOP_NH * 4);
@@ -360,6 +419,7 @@ int main(void)
     /* tells the handover script that there is somebody to wait for */
     int on = openat(run, "on", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
     if (on >= 0) close(on);
+    if (update) return run_update(fd, run, proc, s);
     int hops = -1;
     if (sound) {
         /* open both ways, so that neither side ever waits for the other */
@@ -427,13 +487,7 @@ int main(void)
         flip(fd);
     }
 
-    xioctl(fd, DRM_IOCTL_DROP_MASTER, NULL);
-    int f = openat(run, "free.tmp", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-    if (f >= 0) {
-        dprintf(f, "%.1f\n", c.logo > SCENE_END + 1 ? c.logo - SCENE_END : 1);
-        close(f);
-        renameat(run, "free.tmp", run, "free");
-    }
+    let_go(fd, run, c.logo > SCENE_END + 1 ? c.logo - SCENE_END : 1);
     style->destroy(s);
     free(bottom);
     free(spare);

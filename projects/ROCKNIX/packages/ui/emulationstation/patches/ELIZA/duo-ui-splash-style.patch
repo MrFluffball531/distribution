@@ -1,49 +1,73 @@
 --- a/es-app/src/guis/GuiMenu.cpp
 +++ b/es-app/src/guis/GuiMenu.cpp
-@@ -1985,6 +1985,46 @@
- 	}
+@@ -130,6 +130,60 @@
+ #define fake_gettext_resolution_max_1K  _("maximum 1920x1080")
+ #define fake_gettext_resolution_max_640 _("maximum 640x480")
  
- #if defined(ROCKNIX)
-+	// Boot splash and loading screen, read by rocknix-splash at the next start
++#if defined(ROCKNIX)
++// Boot splash and loading screen, read by rocknix-splash at the next start
++static void openBootScreenSettings(Window* window)
++{
++	auto s = new GuiSettings(window, _("BOOT SCREEN").c_str());
++
++	auto style = std::make_shared<OptionListComponent<std::string>>(window, _("STYLE"), false);
++	std::string selected = SystemConf::getInstance()->get("rocknix.splash.style");
++	if (selected.empty())
++		selected = "retro";
++
++	style->add(_("16-BIT"), "retro", selected == "retro");
++	style->add(_("8-BIT"), "8bit", selected == "8bit");
++	style->add(_("SMOOTH"), "smooth", selected == "smooth");
++	style->add(_("PLAIN"), "plain", selected == "plain");
++	style->add(_("RANDOM"), "random", selected == "random");
++
++	if (!style->hasSelection())
++		style->selectFirstItem();
++
++	s->addWithDescription(_("STYLE"), _("Shown the next time the device starts."), style);
++	s->addSaveFunc([style]
 +	{
-+		auto splashStyle = std::make_shared<OptionListComponent<std::string>>(mWindow, _("BOOT SCREEN STYLE"), false);
-+		std::string selectedSplash = SystemConf::getInstance()->get("rocknix.splash.style");
-+		if (selectedSplash.empty())
-+			selectedSplash = "retro";
-+
-+		splashStyle->add(_("16-BIT"), "retro", selectedSplash == "retro");
-+		splashStyle->add(_("8-BIT"), "8bit", selectedSplash == "8bit");
-+		splashStyle->add(_("SMOOTH"), "smooth", selectedSplash == "smooth");
-+		splashStyle->add(_("PLAIN"), "plain", selectedSplash == "plain");
-+		splashStyle->add(_("RANDOM"), "random", selectedSplash == "random");
-+
-+		if (!splashStyle->hasSelection())
-+			splashStyle->selectFirstItem();
-+
-+		s->addWithDescription(_("BOOT SCREEN STYLE"), _("Shown the next time the device starts."), splashStyle);
-+		s->addSaveFunc([splashStyle]
++		if (style->changed())
 +		{
-+			if (splashStyle->changed())
-+			{
-+				SystemConf::getInstance()->set("rocknix.splash.style", splashStyle->getSelected());
-+				SystemConf::getInstance()->saveSystemConf();
-+			}
-+		});
++			SystemConf::getInstance()->set("rocknix.splash.style", style->getSelected());
++			SystemConf::getInstance()->saveSystemConf();
++		}
++	});
 +
-+		auto splashSound = std::make_shared<SwitchComponent>(mWindow);
-+		bool splashSoundOn = SystemConf::getInstance()->get("rocknix.splash.sound") != "0";
-+		splashSound->setState(splashSoundOn);
-+		s->addWithDescription(_("BOOT SCREEN MUSIC"), _("Music and sounds while starting. The plain style is always silent."), splashSound);
-+		s->addSaveFunc([splashSound, splashSoundOn]
++	auto sound = std::make_shared<SwitchComponent>(window);
++	bool soundOn = SystemConf::getInstance()->get("rocknix.splash.sound") != "0";
++	sound->setState(soundOn);
++	s->addWithDescription(_("MUSIC"), _("Music and sounds while starting. The plain style is always silent."), sound);
++	s->addSaveFunc([sound, soundOn]
++	{
++		if (sound->getState() != soundOn)
 +		{
-+			if (splashSound->getState() != splashSoundOn)
-+			{
-+				SystemConf::getInstance()->set("rocknix.splash.sound", splashSound->getState() ? "1" : "0");
-+				SystemConf::getInstance()->saveSystemConf();
-+			}
-+		});
-+	}
++			SystemConf::getInstance()->set("rocknix.splash.sound", sound->getState() ? "1" : "0");
++			SystemConf::getInstance()->saveSystemConf();
++		}
++	});
 +
- 	// Bottom screen content - only visible when 2+ displays detected
-   if (Utils::Platform::GetEnv("DEVICE_HAS_DUAL_SCREEN") == "true"){
- 	if (brightnesses.size() >= 2)
++	s->addEntry(_("SAVE AND RESTART TO SEE IT"), false, [window, s]
++	{
++		window->pushGui(new GuiMsgBox(window, _("RESTART THE DEVICE NOW?"),
++			_("YES"), [s] { s->save(); Utils::Platform::quitES(Utils::Platform::QuitMode::REBOOT); },
++			_("NO"), nullptr));
++	});
++
++	window->pushGui(s);
++}
++#endif
++
+ GuiMenu::GuiMenu(Window *window, bool animate) : GuiComponent(window), mMenu(window, _("MAIN MENU").c_str())
+ {
+ 	// MAIN MENU
+@@ -174,6 +228,9 @@
+ 		addEntry(GuiControllersSettings::getControllersSettingsLabel(), true, [window] { GuiControllersSettings::openControllersSettings(window); }, "iconControllers");
+ 		addEntry(_("USER INTERFACE SETTINGS").c_str(), true, [this] { openUISettings(); }, "iconUI");
+ 		addEntry(_("GAME COLLECTION SETTINGS").c_str(), true, [this] { openCollectionSystemSettings(); }, "iconAdvanced");
++#if defined(ROCKNIX)
++		addEntry(_("BOOT SCREEN").c_str(), true, [window] { openBootScreenSettings(window); }, "iconUI");
++#endif
+ 		addEntry(_("SOUND SETTINGS").c_str(), true, [this] { openSoundSettings(); }, "iconSound");
+ 
+ 		if (ApiSystem::getInstance()->isScriptingSupported(ApiSystem::WIFI))

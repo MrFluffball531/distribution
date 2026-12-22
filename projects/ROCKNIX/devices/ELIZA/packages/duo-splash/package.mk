@@ -5,7 +5,7 @@
 # in place of rocknix-splash; init runs it under the same program name.
 
 PKG_NAME="duo-splash"
-PKG_VERSION="2.1"
+PKG_VERSION="2.2"
 PKG_LICENSE="GPL-2.0"
 PKG_SITE="https://rocknix.org"
 PKG_URL=""
@@ -18,7 +18,7 @@ SPLASH_STYLE="retro"
 
 make_init() {
   ${CC} ${CFLAGS} -O3 -Wall -DDEFAULT_STYLE="\"${SPLASH_STYLE}\"" \
-    main.c retro.c 8bit.c smooth.c plain.c -o rocknix-splash ${LDFLAGS} -lm
+    main.c retro.c 8bit.c smooth.c plain.c update.c -o rocknix-splash ${LDFLAGS} -lm
 }
 
 makeinstall_init() {

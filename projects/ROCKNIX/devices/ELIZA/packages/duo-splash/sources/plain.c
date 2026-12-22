@@ -5,6 +5,7 @@
 #include "raster.h"
 #include "logo.h"
 #include "caption.h"
+#include "update.h"
 
 #define LOGO_W 1100.0f
 
@@ -69,6 +70,11 @@ static void top(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
 
 static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
 {
+    if (splash_update) {
+        for (int y = 0; y < BOT_H; y++) memset(dst + (size_t)y * stride, 0, BOT_W * 4);
+        sans_screen(splash_update, c->t, dst, stride);
+        return;
+    }
     int k = fade(c->t, 0.7f);
     for (int y = 0; y < BOT_H; y++) {
         const uint8_t *a = s->text + y * BOT_W;

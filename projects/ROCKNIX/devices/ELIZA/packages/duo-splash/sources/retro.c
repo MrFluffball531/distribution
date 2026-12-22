@@ -8,9 +8,11 @@
  * consoles of the time did it.
  */
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "scene.h"
+#include "update.h"
 
 #define TW 480
 #define TH 270
@@ -365,6 +367,72 @@ static void draw_top(Scene *s, int f, int lf, int gf)
     draw_letters(s, lf, gf);
 }
 
+/* ---- update screen: a window like in the role-playing games of the time ---- */
+
+typedef struct { uint32_t *px, c; } Ink;
+static void dot(void *ctx, int x, int y)
+{
+    const Ink *k = ctx;
+    if (x >= 0 && x < BW && y >= 0 && y < BH) k->px[y * BW + x] = k->c;
+}
+
+static void centred(Scene *s, const char *t, int y, int zoom, uint32_t c)
+{
+    int x = (BW - dots_width(t, zoom)) / 2;
+    dots_text(t, x + zoom, y + zoom, zoom, dot, &(Ink){ s->bot, 0x0a0518 });
+    dots_text(t, x, y, zoom, dot, &(Ink){ s->bot, c });
+}
+
+static void draw_update(Scene *s, const Update *u, float t)
+{
+    enum { X0 = 16, X1 = BW - 16, Y0 = 16, Y1 = 224, CELLS = 32 };
+    int open = (int)((t - 0.5f) * 6) * 20, mid = (Y0 + Y1) / 2, half = (Y1 - Y0) / 2;
+    if (open <= 0) return;
+    if (open > half) open = half;
+    for (int y = mid - open; y < mid + open; y++)
+        for (int x = X0; x < X1; x++) {
+            int e = x - X0, g = X1 - 1 - x, v = y - (mid - open), w = mid + open - 1 - y;
+            int d = e < g ? e : g, h = v < w ? v : w;
+            uint32_t *o = &s->bot[y * BW + x];
+            if (d + h < 3) continue;                            /* cut corners */
+            int m = d < h ? d : h;
+            if (d + h < 5) m = d + h - 3;
+            *o = m == 0 ? 0x0a0518 : m == 1 ? 0xffe9c4 : m == 2 ? 0xffb27a : m == 3 ? 0x0a0518 :
+                ramp(sky_pal + 1, 4, (y - Y0) * 40 / (Y1 - Y0), x, y);
+        }
+    if (open < half) return;
+
+    if (u->state == UP_FAIL) {
+        centred(s, u->head, 52, 2, 0xff7a55);
+        centred(s, u->what, 96, 1, 0xffffff);
+        centred(s, u->foot, 122, 1, 0xc6c6d0);
+        centred(s, u->info, 188, 1, 0xffdc74);
+        return;
+    }
+    char b[64];
+    centred(s, u->head, 32, 1, 0xffdc74);
+    snprintf(b, sizeof(b), "%d%%", (int)(u->pct * 100 + 0.01f));
+    centred(s, b, 54, 5, 0xffffff);
+
+    int bx = (BW - CELLS * 8) / 2, by = 106, on = (int)(u->pct * CELLS + 0.01f);
+    for (int y = -2; y < 14; y++)
+        for (int x = -2; x < CELLS * 8 + 1; x++)
+            s->bot[(by + y) * BW + bx + x] = y == -2 || y == 13 || x == -2 || x == CELLS * 8 ? 0xffb27a : 0x0a0518;
+    for (int i = 0; i < CELLS; i++) {
+        int lit = i < on || (i == on && u->state == UP_RUN && (int)(t * 3) & 1);
+        if (!lit) continue;
+        for (int y = 0; y < 12; y++)
+            for (int x = 0; x < 7; x++) s->bot[(by + y) * BW + bx + i * 8 + x] = metal(0, y * 2, i * 8 + x, y);
+    }
+    centred(s, u->what, 134, 2, 0xffffff);
+    if (u->state == UP_RUN) {
+        snprintf(b, sizeof(b), "STEP %d OF %d", u->step, UP_STEPS);
+        centred(s, b, 156, 1, 0xa49cc8);
+    }
+    centred(s, u->info, 172, 1, 0xa49cc8);
+    centred(s, u->foot, 200, 1, (int)(t * 1.5f) & 1 ? 0xffb27a : 0xff7a55);
+}
+
 static void draw_bottom(Scene *s, const Clock *c)
 {
     int f = frame(c->t), lf = logo_frame(c);
@@ -395,7 +463,8 @@ static void draw_bottom(Scene *s, const Clock *c)
         if (on) for (int k = -w / 2; k < w / 2; k++)
             s->bot[y * BW + x + k] = y < 40 ? 0xffd27a : y < 80 ? 0xf57d4a : 0xa33352;
     }
-    if (s->first && f > 100) text(s->bot, "FIRST START   THIS TAKES A MINUTE", BH - 22, 0xf4ecff);
+    if (splash_update) draw_update(s, splash_update, c->t);
+    else if (s->first && f > 100) text(s->bot, "FIRST START   THIS TAKES A MINUTE", BH - 22, 0xf4ecff);
     else if (!s->first && c->load >= 0) {
         /* fixed width, so the word stands still while the dots count */
         static const char *const dots[] = { "LOADING   ", "LOADING.  ", "LOADING.. ", "LOADING..." };

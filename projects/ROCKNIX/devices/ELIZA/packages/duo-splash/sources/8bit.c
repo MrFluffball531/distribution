@@ -5,9 +5,11 @@
  * palette; the water is the top picture mirrored through a second, darker
  * palette. No blending, no dithering, motion in coarse steps.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "scene.h"
+#include "update.h"
 
 #define TW 240
 #define TH 135
@@ -181,6 +183,64 @@ static const uint8_t font[][7] = {
     { 14,17,17,17,17,17,14 }, { 30,17,17,17,17,17,30 }, { 15,16,16,19,17,17,15 }, { 0,0,0,0,0,12,12 },
 };
 
+/* ---- update screen: one black box, everything in whole tiles ---- */
+
+typedef struct { uint8_t *px; int c; } Ink;
+static void dot(void *ctx, int x, int y)
+{
+    const Ink *k = ctx;
+    if (x >= 0 && x < BW && y >= 0 && y < BH) k->px[y * BW + x] = k->c;
+}
+
+/* Breaks into two lines where one is too long for this few pixels */
+static void centred(Scene *s, const char *t, int y, int zoom, int c)
+{
+    char b[64];
+    snprintf(b, sizeof(b), "%s", t);
+    if (dots_width(b, zoom) > BW - 18) {
+        char *cut = b + strlen(b) / 2 + 3;
+        while (cut > b && *cut != ' ') cut--;
+        if (cut > b) {
+            *cut = 0;
+            centred(s, cut + 1, y + 9 * zoom, zoom, c);
+        }
+    }
+    dots_text(b, (BW - dots_width(b, zoom)) / 2, y, zoom, dot, &(Ink){ s->bot, c });
+}
+
+static void draw_update(Scene *s, const Update *u, int f)
+{
+    enum { X0 = 4, X1 = BW - 4, Y0 = 6, Y1 = BH - 6, CELLS = 16 };
+    char b[64];
+    if (f < 8) return;
+    for (int y = Y0; y < Y1; y++)
+        for (int x = X0; x < X1; x++) {
+            int d = x - X0 < X1 - 1 - x ? x - X0 : X1 - 1 - x, h = y - Y0 < Y1 - 1 - y ? y - Y0 : Y1 - 1 - y;
+            int m = d < h ? d : h;
+            if (d + h) s->bot[y * BW + x] = m == 1 ? WHITE : BLACK;
+        }
+    if (u->state == UP_FAIL) {
+        centred(s, u->head, 18, 1, RED);
+        centred(s, u->what, 38, 1, WHITE);
+        centred(s, u->foot, 64, 1, GREY);
+        centred(s, u->info, 89, 1, SUN);
+        return;
+    }
+    centred(s, u->head, 13, 1, SUN);
+    snprintf(b, sizeof(b), "%d%%", (int)(u->pct * 100 + 0.01f));
+    centred(s, b, 25, 3, WHITE);
+    int on = (int)(u->pct * CELLS + 0.01f), bx = (BW - CELLS * 8) / 2 + 1;
+    for (int i = 0; i < CELLS; i++) {
+        int lit = i < on || (i == on && u->state == UP_RUN && f / 5 & 1);
+        for (int y = 0; y < 7; y++)
+            for (int x = 0; x < 6; x++)
+                s->bot[(52 + y) * BW + bx + i * 8 + x] = !lit ? W_PLUM : y < 2 ? PINK : y > 5 ? DRED : RED;
+    }
+    centred(s, u->what, 65, 1, WHITE);
+    centred(s, u->info, 77, 1, GREY);
+    centred(s, u->foot, 92, 1, f / 10 & 1 ? SUN : LIT);
+}
+
 static void draw_bottom(Scene *s, const Clock *c, int f)
 {
     int lf = logo_tick(c), rough = lf >= land(0) && lf < land(NL - 1) + 5 ? 2 : 1;
@@ -203,7 +263,8 @@ static void draw_bottom(Scene *s, const Clock *c, int f)
         if (f > 8 && (f / 2 + p) % 12 < 5)
             memset(&s->bot[y * BW + x - w / 2], y < 24 ? SUNHI : y < 46 ? SUN : RUST, w);
     }
-    if (s->first ? f > 32 : c->load >= 0) {
+    if (splash_update) draw_update(s, splash_update, f);
+    else if (s->first ? f > 32 : c->load >= 0) {
         static const char *const dots[] = { "LOADING   ", "LOADING.  ", "LOADING.. ", "LOADING..." };
         const char *t = s->first ? "FIRST START - PLEASE WAIT" : dots[(lf - 63) / 6 & 3];
         int x = (BW - (int)strlen(t) * 6) / 2;

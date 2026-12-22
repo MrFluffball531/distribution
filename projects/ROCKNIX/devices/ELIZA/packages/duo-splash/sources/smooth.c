@@ -15,6 +15,7 @@
 #include "raster.h"
 #include "logo.h"
 #include "caption.h"
+#include "update.h"
 
 #define TW 1920                 /* top screen as you look at it */
 #define TH 1080
@@ -470,7 +471,12 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
     uint32_t cap = (uint32_t)(150 * (s->first ? smooth(1.6f, 2.4f, t) :
         c->load < 0 ? 0 : smooth(0, 0.8f, c->logo - SCENE_END) * (0.72f + 0.28f * sinf(t * 2.6f))));
 
+    /* the update screen writes on darker water */
+    float dark = splash_update ? smooth(0.3f, 1.4f, t) : 0;
+    if (splash_update) cap = 0;
+
     for (int y = 0; y < BOT_H; y++) {
+        uint32_t dim = (uint32_t)(256 * (1 - dark * (0.3f + 0.6f * smooth(60, 330, y))));
         const uint16_t *p1 = s->ph1 + y * BOT_W, *p2 = s->ph2 + y * BOT_W;
         const uint8_t *d = s->dither[y & 63];
         uint8_t *o = dst + (size_t)y * stride;
@@ -483,7 +489,7 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
             sy = sy < 0 ? -sy : sy >= BOT_H ? BOT_H - 1 : sy;
             sx = sx < 0 ? 0 : sx >= BOT_W ? BOT_W - 1 : sx;
             const uint16_t *m = s->mix + (sy * BOT_W + sx) * 4;
-            uint32_t k = 256 + (s1 * 5 >> 7);       /* wave faces catch or lose light */
+            uint32_t k = (256 + (s1 * 5 >> 7)) * dim >> 8;  /* wave faces catch or lose light */
             uint32_t n = d[x & 255];
             o[x * 4 + 0] = sat8(((m[0] * k >> 8) + n) / FP);
             o[x * 4 + 1] = sat8(((m[1] * k >> 8) + n) / FP);
@@ -499,6 +505,7 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
                 }
         }
     }
+    if (splash_update) sans_screen(splash_update, t, dst, stride);
 }
 
 const Style style_smooth = { "smooth", 20, create, top, bottom, destroy };

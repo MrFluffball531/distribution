@@ -52,6 +52,14 @@ if [ "${MODE}" = "check" ]; then
   exit 0
 fi
 
+FLAG="${ABL_FLAG:-/storage/.allow-abl-flash}"
+if [ ! -f "${FLAG}" ]; then
+  echo "ABL: flashing is off, create ${FLAG} to allow it"
+  [ "${SA}" = "${SUM}" ] && echo "abl_a: same as image" || echo "abl_a: differs"
+  [ "${SB}" = "${SUM}" ] && echo "abl_b: same as image" || echo "abl_b: differs"
+  exit 0
+fi
+
 if [ "${SA}" = "${SUM}" ] && [ "${SB}" = "${SUM}" ]; then
   echo "ABL already up to date"
   exit 0

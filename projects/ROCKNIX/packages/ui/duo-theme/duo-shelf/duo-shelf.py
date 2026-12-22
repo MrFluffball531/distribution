@@ -696,6 +696,16 @@ class Library:
 # ============================================================ covers
 
 
+def strip_artboard(raw):
+    """SVG covers carry a solid artboard rectangle; drop it."""
+    head = raw[:200].lstrip()
+    if not (head.startswith(b"<?xml") or head.startswith(b"<svg")):
+        return raw
+    import re
+    return re.sub(rb'<rect[^>]*id="Artboard[^"]*"[^>]*/>', b"",
+                  raw, count=1)
+
+
 class Covers:
     """Cover thumbnails: fetched and scaled in threads, uploaded here."""
 
@@ -741,6 +751,7 @@ class Covers:
                 self.state[url] = "none"
 
     def _scaled(self, raw):
+        raw = strip_artboard(raw)
         rw = rw_mem(raw, len(raw))
         if not rw:
             return None
@@ -2022,7 +2033,7 @@ def draw_panel(ren, txt, L, g, pic, top):
     u = L.u
     x, w = L.panel_x, L.panel_w
     y0, h = L.top, L.view
-    rounded(ren, (0, 0, 0, 120), x, y0, w, h, int(2.0 * u))
+    rounded(ren, (0, 0, 0, 0), x, y0, w, h, int(2.0 * u))
     pad = int(2.4 * u)
     ix, iw = x + pad, w - 2 * pad
     y = y0 + pad
@@ -2542,7 +2553,7 @@ class Shelf:
     # -------------------------------------------------- state
 
     def poll(self, now):
-        if now - self.last_poll < 0.2:
+        if now - self.last_poll < 0.04:
             return
         self.last_poll = now
         s = read_system()
@@ -2576,7 +2587,7 @@ class Shelf:
 
     # -------------------------------------------------- frame
 
-    SLIDE = 0.38   # seconds the backdrop takes to slide to a new system
+    SLIDE = 0.26   # seconds the backdrop takes to slide to a new system
 
     def colours(self, system):
         """(top, bottom, label, look) for a system."""
