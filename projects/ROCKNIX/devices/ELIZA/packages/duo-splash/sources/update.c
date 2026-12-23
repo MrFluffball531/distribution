@@ -287,6 +287,22 @@ static void write_line(uint8_t *px, const char *t, float size, int y, int lum)
     }
 }
 
+void sans_note(const char *note, float t, uint8_t *dst, uint32_t stride)
+{
+    static uint8_t *px;
+    uint32_t in = (uint32_t)(256 * clampf((t - 0.7f) / 0.8f, 0, 1));
+    if (!px) {
+        if (!(px = calloc(BOT_W * BOT_H, 1))) return;
+        write_line(px, note, 36, BOT_H - 84, 235);
+    }
+    for (int y = BOT_H - 130; y < BOT_H - 60; y++)
+        for (int x = 0; x < BOT_W; x++) {
+            uint32_t k = px[y * BOT_W + x] * in >> 8;
+            uint8_t *o = dst + (size_t)y * stride + x * 4;
+            if (k) for (int i = 0; i < 3; i++) o[i] = (uint8_t)((o[i] * (255 - k) + 245 * k) / 255);
+        }
+}
+
 #define BAR_W 820
 #define BAR_H 16
 #define BAR_Y 500

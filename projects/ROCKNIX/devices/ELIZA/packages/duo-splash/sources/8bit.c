@@ -151,7 +151,7 @@ static const char *const leap[] = { ".rr....rr..", "rr......rr." };
 
 static void draw_pebble(Scene *s, const Clock *c)
 {
-    float f = hop(&s->hop, c, s->stops, 0.4f);
+    float f = hop(&s->hop, c, s->stops, 0.4f, 60 / 150.0f / 2);
     if (c->load < 0) return;
     int a = s->hop.from, b = s->hop.at, up = f < 1, x = s->stopx[b], y = s->stopy[b];
     float in = (c->logo - SCENE_END) / 0.5f;
@@ -264,6 +264,7 @@ static void draw_bottom(Scene *s, const Clock *c, int f)
             memset(&s->bot[y * BW + x - w / 2], y < 24 ? SUNHI : y < 46 ? SUN : RUST, w);
     }
     if (splash_update) draw_update(s, splash_update, f);
+    else if (splash_note) { if (f > 10) centred(s, splash_note, BH - 11, 1, SUN); }
     else if (s->first ? f > 32 : c->load >= 0) {
         static const char *const dots[] = { "LOADING   ", "LOADING.  ", "LOADING.. ", "LOADING..." };
         const char *t = s->first ? "FIRST START - PLEASE WAIT" : dots[(lf - 63) / 6 & 3];

@@ -30,6 +30,9 @@ void dots_text(const char *t, int x, int y, int zoom, Dot put, void *ctx);
 /* The whole screen in smooth letters over what is already in dst */
 void sans_screen(const Update *u, float t, uint8_t *dst, uint32_t stride);
 
+/* One quiet line near the bottom edge */
+void sans_note(const char *note, float t, uint8_t *dst, uint32_t stride);
+
 /* The feed from device.init. update_poll returns -1 when the text console
  * has to come back. */
 int update_begin(int run, int proc);

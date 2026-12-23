@@ -93,6 +93,7 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
                 o[0] = o[1] = o[2] = v;
             }
     }
+    if (splash_note) sans_note(splash_note, c->t, dst, stride);
 }
 
 const Style style_plain = { "plain", 20, create, top, bottom, destroy };

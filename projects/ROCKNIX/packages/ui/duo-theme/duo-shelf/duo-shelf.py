@@ -285,6 +285,59 @@ def glow(ren, col, x, y, w, h, r, size, strength):
                     r + s, 1)
 
 
+def glow_in(ren, col, x, y, w, h, r, size, strength):
+    """A soft glow just inside a rounded box: rings fading inwards."""
+    steps = max(1, int(size))
+    for s in range(steps):
+        a = int(strength * (1.0 - s / float(steps)) ** 1.6)
+        if a > 0 and w - 2 * s > 2 and h - 2 * s > 2:
+            outline(ren, col + (a,), x + s, y + s,
+                    w - 2 * s, h - 2 * s, max(0, r - s), 1)
+
+
+# ---- optional C helper (libduofast.so): a whole shape in one SDL call
+_FAST = None
+for _path in ("/usr/lib/libduofast.so", "libduofast.so"):
+    try:
+        _FAST = ctypes.CDLL(_path)
+        break
+    except OSError:
+        _FAST = None
+if _FAST is not None:
+    try:
+        _V, _I = ctypes.c_void_p, ctypes.c_int
+        _FAST.duo_init.argtypes = [_V, _V]
+        _FAST.duo_init.restype = _I
+        _FAST.duo_rounded.argtypes = [_V] + [_I] * 9
+        _FAST.duo_outline.argtypes = [_V] + [_I] * 10
+        _FAST.duo_glow.argtypes = [_V] + [_I] * 10
+        _FAST.duo_glow_in.argtypes = [_V] + [_I] * 10
+        if not _FAST.duo_init(
+                ctypes.cast(SDL.SDL_SetRenderDrawColor, _V),
+                ctypes.cast(SDL.SDL_RenderFillRects, _V)):
+            raise OSError("duofast init")
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        _FAST = None
+if _FAST is not None:
+    def rounded(ren, col, x, y, w, h, r):
+        _FAST.duo_rounded(ren, col[0], col[1], col[2],
+                          col[3] if len(col) > 3 else 255,
+                          int(x), int(y), int(w), int(h), int(r))
+
+    def outline(ren, col, x, y, w, h, r, t):
+        _FAST.duo_outline(ren, col[0], col[1], col[2],
+                          col[3] if len(col) > 3 else 255,
+                          int(x), int(y), int(w), int(h), int(r), int(t))
+
+    def glow(ren, col, x, y, w, h, r, size, strength):
+        _FAST.duo_glow(ren, col[0], col[1], col[2], int(x), int(y),
+                       int(w), int(h), int(r), int(size), int(strength))
+
+    def glow_in(ren, col, x, y, w, h, r, size, strength):
+        _FAST.duo_glow_in(ren, col[0], col[1], col[2], int(x), int(y),
+                          int(w), int(h), int(r), int(size), int(strength))
+
+
 def triangle(ren, col, cx, cy, size, up):
     h = int(size * 0.55)
     for k in range(h):
@@ -419,7 +472,12 @@ class Text:
         f = self.font(weight, max(6, int(size)))
         if not f:
             return None
-        surf = ttf_render(f, s.encode(), Colour(col[0], col[1], col[2], 255))
+        surf = None
+        if not s.isascii():
+            surf = self._mixed(s, f, max(6, int(size)), col)
+        if not surf:
+            surf = ttf_render(f, s.encode(),
+                              Colour(col[0], col[1], col[2], 255))
         if not surf:
             return None
         t = tex_from_surface(self.ren, surf)
@@ -430,6 +488,80 @@ class Text:
         tex_query(t, None, None, ctypes.byref(w), ctypes.byref(h))
         self.cache[key] = (t, w.value, h.value)
         return self.cache[key]
+
+    SPARE_FONTS = ("/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+                   "/usr/share/fonts/truetype/noto-cjk/NotoSansCJKsc-Regular.otf")
+    _tools = False
+
+    def _kit(self):
+        """SDL2_ttf / SDL calls for the fallback (None if unavailable)."""
+        if self._tools is False:
+            try:
+                self._tools = (
+                    bind(TTF, "TTF_GlyphIsProvided32", c_int, c_ptr, c_u32),
+                    bind(TTF, "TTF_FontAscent", c_int, c_ptr),
+                    bind(SDL, "SDL_UpperBlit", c_int, c_ptr, c_ptr, c_ptr,
+                         c_ptr),
+                    bind(SDL, "SDL_SetSurfaceBlendMode", c_int, c_ptr, c_int))
+            except (AttributeError, TypeError):
+                self._tools = None
+        return self._tools
+
+    def _spare(self, size):
+        """The fallback fonts at this size, opened when first needed."""
+        out = []
+        for p in self.SPARE_FONTS:
+            key = ("spare", p, size)
+            if key not in self.fonts:
+                self.fonts[key] = (ttf_open(p.encode(), size)
+                                   if os.path.exists(p) else None)
+            if self.fonts[key]:
+                out.append(self.fonts[key])
+        return out
+
+    def _mixed(self, s, f, size, col):
+        """Text with characters Inter lacks: every run is drawn with the
+        first font that has its characters, then joined on one baseline."""
+        kit = self._kit()
+        spare = self._spare(size) if kit else None
+        if not spare:
+            return None
+        has, ascent, blit, blend = kit
+        runs = []                      # [font, text]
+        for ch in s:
+            font = f
+            if not has(f, ord(ch)):
+                for g in spare:
+                    if has(g, ord(ch)):
+                        font = g
+                        break
+            if runs and runs[-1][0] == font:
+                runs[-1][1] += ch
+            else:
+                runs.append([font, ch])
+        if len(runs) == 1 and runs[0][0] == f:
+            return None                # nothing missing: the usual way
+        colour = Colour(col[0], col[1], col[2], 255)
+        parts = []
+        for font, text in runs:
+            sf = ttf_render(font, text.encode(), colour)
+            if sf:
+                parts.append((sf, ascent(font)))
+        if not parts:
+            return None
+        base = max(a for _, a in parts)
+        sizes = [Surface.from_address(sf) for sf, _ in parts]
+        w = sum(z.w for z in sizes)
+        h = max(base - a + z.h for (_, a), z in zip(parts, sizes))
+        out = surf_new(0, max(1, w), max(1, h), 32, ARGB8888)
+        x = 0
+        for (sf, a), z in zip(parts, sizes):
+            if out:
+                blend(sf, 0)           # copy the pixels as they are
+                blit(sf, None, out, ctypes.byref(Rect(x, base - a, 0, 0)))
+            x += z.w
+            surf_free(sf)
+        return out or None
 
     def width(self, s, weight, size):
         e = self.texture(s, weight, size, (255, 255, 255)) if s else None
@@ -706,6 +838,30 @@ def strip_artboard(raw):
                   raw, count=1)
 
 
+# ---- glow that follows a picture's shape (libduofast.so: duo_edge_glow)
+class _SurfPix(ctypes.Structure):
+    _fields_ = [("flags", c_u32), ("format", c_ptr), ("w", c_int),
+                ("h", c_int), ("pitch", c_int), ("pixels", c_ptr)]
+
+
+_EDGE = None
+for _path in ("/usr/lib/libduofast.so", "libduofast.so"):
+    try:
+        _EDGE = ctypes.CDLL(_path)
+        _EDGE.duo_edge_glow.argtypes = [ctypes.c_void_p, c_int,
+                                        ctypes.c_void_p, c_int,
+                                        c_int, c_int, c_int]
+        _EDGE.duo_edge_glow.restype = c_int
+        break
+    except (OSError, AttributeError):
+        _EDGE = None
+_tex_blend = bind(SDL, "SDL_SetTextureBlendMode", c_int, c_ptr, c_int)
+_tex_color = bind(SDL, "SDL_SetTextureColorMod", c_int, c_ptr,
+                  ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ubyte)
+_tex_alpha = bind(SDL, "SDL_SetTextureAlphaMod", c_int, c_ptr,
+                  ctypes.c_ubyte)
+
+
 class Covers:
     """Cover thumbnails: fetched and scaled in threads, uploaded here."""
 
@@ -721,6 +877,8 @@ class Covers:
         self.done = []       # (url, surface) ready for upload
         self.lru = []
         self.slots = threading.Semaphore(2)
+        self.glowtex = {}    # url -> glow texture that follows the shape
+        self.want_glow = not limit
 
     def busy(self):
         with self.lock:
@@ -778,16 +936,47 @@ class Covers:
             s = Surface.from_address(surf)
             w, h = s.w, s.h
             t = tex_from_surface(self.ren, surf)
+            gt = self._edge(surf, w, h) if (self.want_glow and t) else None
             surf_free(surf)
             with self.lock:
                 self.state[url] = (t, w, h) if t else "none"
+                if gt:
+                    self.glowtex[url] = gt
                 if not t:
                     continue
                 self.lru.append(url)
                 while len(self.lru) > self.LIMIT:
-                    old = self.state.pop(self.lru.pop(0), None)
+                    key = self.lru.pop(0)
+                    old = self.state.pop(key, None)
+                    gold = self.glowtex.pop(key, None)
+                    if gold:
+                        tex_free(gold)
                     if isinstance(old, tuple):
                         tex_free(old[0])
+
+    def _edge(self, surf, w, h):
+        """A white glow texture hugging the picture's own opaque shape."""
+        if _EDGE is None:
+            return None
+        try:
+            dst = surf_new(0, w, h, 32, ARGB8888)
+            if not dst:
+                return None
+            a = _SurfPix.from_address(surf)
+            b = _SurfPix.from_address(dst)
+            ok = _EDGE.duo_edge_glow(a.pixels, a.pitch, b.pixels, b.pitch,
+                                     w, h, max(2, self.box // 6))
+            t = tex_from_surface(self.ren, dst) if ok == 0 else None
+            surf_free(dst)
+            if t:
+                _tex_blend(t, 1)
+            return t
+        except Exception:
+            return None
+
+    def glow_for(self, url):
+        with self.lock:
+            return self.glowtex.get(url)
 
     def get(self, url):
         with self.lock:
@@ -1441,6 +1630,35 @@ KB_FIFO = RUN + "/keys"
 BTN_START, BTN_SELECT, BTN_L1 = 0x13b, 0x13a, 0x136
 
 
+def key_glyph(ren, kind, col, rc):
+    """Shift, caps lock and backspace drawn as shapes: the font has no
+    such symbols and showed a square with an X."""
+    def box(x, y, w, h):  # never draws outside the key
+        x0, y0 = max(x, rc.x), max(y, rc.y)
+        x1, y1 = min(x + w, rc.x + rc.w), min(y + h, rc.y + rc.h)
+        if x1 > x0 and y1 > y0:
+            fill(ren, col, x0, y0, x1 - x0, y1 - y0)
+    cx = rc.x + rc.w // 2
+    cy = rc.y + rc.h // 2
+    s = max(4, int(rc.h * 0.22))               # half the arrow's size
+    t = max(2, int(s * 0.5))                   # half the stem's thickness
+    stem = int(s * 0.9)
+    if kind in ("shift", "caps"):
+        bar = max(2, s // 4)
+        total = s + 1 + stem + (2 * bar if kind == "caps" else 0)
+        top = cy - total // 2
+        for i in range(s + 1):                 # head, wider downwards
+            box(cx - i, top + i, 2 * i + 1, 1)
+        box(cx - t, top + s + 1, 2 * t + 1, stem)
+        if kind == "caps":                     # the bar under a caps lock
+            box(cx - s, top + s + 1 + stem + bar, 2 * s + 1, bar)
+    else:                                      # backspace: arrow to the left
+        left = cx - s - s // 3
+        for i in range(s + 1):
+            box(left + i, cy - i, 1, 2 * i + 1)
+        box(left + s + 1, cy - t, int(s * 1.5), 2 * t + 1)
+
+
 def K(label, act=None, w=1.0):
     return (label, act if act is not None else "t:" + label, w)
 
@@ -1737,9 +1955,14 @@ class Keyboard:
             dark = act == "ok" or on or self.flash[0] == (r, c) or \
                 self.down == (r, c)
             px = int(rc.h * (0.40 if len(label) == 1 else 0.30))
-            txt.draw(label, "SemiBold", px, INK if dark else WHITE,
-                     rc.x, rc.y + (rc.h - int(px * 1.2)) // 2, rc.w,
-                     align="center")
+            glyph = {"shift": "caps" if self.shift == 2 else "shift",
+                     "back": "back"}.get(act)
+            if glyph:  # shapes, not font symbols
+                key_glyph(ren, glyph, INK if dark else WHITE, rc)
+            else:
+                txt.draw(label, "SemiBold", px, INK if dark else WHITE,
+                         rc.x, rc.y + (rc.h - int(px * 1.2)) // 2, rc.w,
+                         align="center")
 
 
 # ============================================================ layout
@@ -2108,15 +2331,17 @@ def draw_glow_text(txt, s, weight, px, col, x, y, maxw, light, amount):
                     alpha=int(160 + 95 * min(amount, 1.0)))
 
 
-def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
+def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y, icon=None):
     u = L.u
+    use_covers = not os.path.exists("/storage/.config/duo-shelf-icons")
     clip_rect(ren, ctypes.byref(Rect(0, L.top - int(1.5 * u),
                                      L.panel_x - int(1.0 * u),
                                      L.view + int(3 * u))))
     first = max(0, int(sc.off // L.row))
     last = min(len(games) - 1, int((sc.off + L.view) // L.row))
     for i in range(max(0, first - 4), min(len(games), last + 5)):
-        covers.want(games[i].art)
+        if use_covers:
+            covers.want(games[i].art)
     name_px = int(L.row * 0.235)
     info_px = int(L.row * 0.165)
     h = L.row - L.gap
@@ -2139,7 +2364,11 @@ def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
         size = int(L.cover * grow)
         cx = x + int(2.2 * u) - (size - L.cover) // 2
         cy = y + (h - size) // 2
-        e = covers.get(g.art) if g.art else None
+        e = covers.get(g.art) if (g.art and use_covers) else None
+        if e is None and icon and not use_covers:
+            t0, w0, h0 = icon  # the system's own transparent icon
+            k0 = min(L.cover / max(w0, 1), L.cover / max(h0, 1))
+            e = (t0, int(w0 * k0), int(h0 * k0))
         if e:
             t, tw, th = e
             dw, dh = int(tw * grow), int(th * grow)
@@ -2149,17 +2378,27 @@ def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
             dw = dh = size
             dx, dy = cx, cy
         rr = max(3, int(L.radius * 0.6))
-        if boost > 0.02:
-            halo = int(7.0 * u)
-            glow(ren, light, dx, dy, dw, dh, rr, halo, int(235 * boost))
-            glow(ren, WHITE, dx, dy, dw, dh, rr, int(halo * 0.35),
-                 int(120 * boost))
         if e:
             render_copy(ren, t, None, ctypes.byref(Rect(dx, dy, dw, dh)))
         else:  # no cover: just its first letter, no box
             txt.draw(g.name[:1].upper(), "Bold", int(dw * 0.45),
                      WHITE, dx, dy + int(dh * 0.22), dw,
                      align="center", alpha=int(140 + 100 * f))
+        if boost > 0.02 and (use_covers or not icon):
+            gt = covers.glow_for(g.art) if (e and use_covers and g.art) \
+                else None
+            if gt:  # the glow follows the picture's own shape
+                tint = mix(light, WHITE, 0.35)
+                _tex_color(gt, int(tint[0]), int(tint[1]), int(tint[2]))
+                _tex_alpha(gt, max(0, min(255, int(255 * boost))))
+                render_copy(ren, gt, None,
+                            ctypes.byref(Rect(dx, dy, dw, dh)))
+            else:
+                ring = max(2, min(int(2.4 * u), min(dw, dh) // 5))
+                glow_in(ren, light, dx, dy, dw, dh, rr, ring,
+                        int(235 * boost))
+                glow_in(ren, WHITE, dx, dy, dw, dh, rr, max(1, ring // 3),
+                        int(150 * boost))
         tx = x + int(2.2 * u) + L.cover + int(3.2 * u) + int(1.2 * u * f)
         tw_max = x + w - tx - int(1.0 * u)
         on = i == sel
@@ -2171,7 +2410,7 @@ def draw_rows(ren, txt, covers, L, sc, games, sel, flash, top, now, sel_y):
                            light, boost)
             txt.draw(g.info, "Medium", info_px, sub, tx,
                      y + h // 2 + int(info_px * 0.15), tw_max,
-                     alpha=int(150 + 90 * f))
+                     alpha=255)
         else:
             draw_glow_text(txt, g.name, weight, name_px, WHITE, tx,
                            y + (h - int(name_px * 1.2)) // 2, tw_max,
@@ -2330,6 +2569,9 @@ class Shelf:
             sys.exit("duo-shelf: " + (sdl_error() or b"").decode())
         show_cursor(0)
         blend_mode(self.ren, 1)
+        draw_colour(self.ren, 0, 0, 0, 255)
+        clear(self.ren)
+        present(self.ren)
         self.txt = Text(self.ren)
         self.pics = Pictures(self.ren)
         self.look = ThemeLook(self.pics)
@@ -2553,7 +2795,7 @@ class Shelf:
     # -------------------------------------------------- state
 
     def poll(self, now):
-        if now - self.last_poll < 0.04:
+        if now - self.last_poll < 0.004:
             return
         self.last_poll = now
         s = read_system()
@@ -2700,7 +2942,7 @@ class Shelf:
             g = games[min(self.sel, n - 1)]
             draw_panel(self.ren, self.txt, L, g, shot or feature, top)
             draw_rows(self.ren, self.txt, self.covers, L, self.sc, games,
-                      self.sel, self.flash, top, now, self.sel_y)
+                      self.sel, self.flash, top, now, self.sel_y, icon)
         elif not self.system:
             draw_message(self.ren, self.txt, L, "Waiting for EmulationStation…")
         elif self.lib.error and games is None:
@@ -2747,10 +2989,22 @@ class Shelf:
                     (self.covers and self.covers.busy()) or
                     (self.big and self.big.busy()))
 
+    def sys_changed(self):
+        """Cheap check: did the top screen pick another system?"""
+        try:
+            m = os.stat(SYSTEM_FILE).st_mtime_ns
+        except OSError:
+            m = 0
+        if m != getattr(self, "_sys_m", None):
+            self._sys_m = m
+            return True
+        return False
+
     def run(self):
         ev = ctypes.create_string_buffer(64)
         while True:
-            wait = 16 if self.busy() else 50
+            live = self.busy()
+            wait = 16 if live else 8
             while wait_event(ev, wait):
                 wait = 0
                 kind = struct.unpack_from("<I", ev.raw, 0)[0]
@@ -2762,6 +3016,9 @@ class Shelf:
                 if kind in TOUCH_EVENTS and not self.hidden:
                     self.touch(kind, ev.raw, Layout(*size_of(self.ren)))
             now = time.time()
+            if (not live and wait and now - self.last_frame < 0.05
+                    and not self.sys_changed()):
+                continue  # idle and nothing new: sleep again
             self.poll(now)
             L = Layout(*size_of(self.ren))
             self.system_keys(L, now)

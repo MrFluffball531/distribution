@@ -15,6 +15,11 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/bin
     install -m 0755 ${PKG_DIR}/duo-shelf/duo-shelf.py ${INSTALL}/usr/bin/duo-shelf
 
+ mkdir -p ${INSTALL}/usr/lib
+   ${CC} ${CFLAGS} -O2 -fPIC -shared \
+     -o ${INSTALL}/usr/lib/libduofast.so \
+     ${PKG_DIR}/duo-shelf/duofast.c -lm
+
   mkdir -p ${INSTALL}/usr/share/duo-shelf/fonts
     cp -f ${PKG_DIR}/duo-shelf/palette.json ${INSTALL}/usr/share/duo-shelf/
     cp -f ${PKG_DIR}/duo-shelf/fonts/* ${INSTALL}/usr/share/duo-shelf/fonts/

@@ -317,7 +317,7 @@ static const char *const leap[] = { "...rro....rro...", "..rro......rro.." };
 static void draw_pebble(Scene *s, const Clock *c)
 {
     int from = s->hop.from, was = s->hop.at;
-    float f = hop(&s->hop, c, s->stops, 0.34f);
+    float f = hop(&s->hop, c, s->stops, 0.34f, 60 / 112.0f / 2);
     if (c->load < 0) return;
     if (s->hop.at != was) from = s->hop.from;
     int to = s->hop.at, up = f < 1;
@@ -464,6 +464,7 @@ static void draw_bottom(Scene *s, const Clock *c)
             s->bot[y * BW + x + k] = y < 40 ? 0xffd27a : y < 80 ? 0xf57d4a : 0xa33352;
     }
     if (splash_update) draw_update(s, splash_update, c->t);
+    else if (splash_note && f > 40) centred(s, splash_note, BH - 24, 1, 0xffdc74);
     else if (s->first && f > 100) text(s->bot, "FIRST START   THIS TAKES A MINUTE", BH - 22, 0xf4ecff);
     else if (!s->first && c->load >= 0) {
         /* fixed width, so the word stands still while the dots count */

@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 # Music and sounds for the boot splash. The splash runs long before there is
-# any audio, so its logo waits for this script to start the music. It plays
-# until EmulationStation is up.
+# any audio, so its logo waits for this script to start the music and keeps in
+# step with it. It plays until EmulationStation is up.
 
 RUN=/run/rocknix-splash
 SHARE=/usr/share/rocknix-splash
@@ -31,6 +31,32 @@ pactl set-sink-volume @DEFAULT_SINK@ "${VOLUME:-60}%" 2>/dev/null
 
 play() { exec paplay --latency-msec=50 "${SOUNDS}/${1}.ogg" 2>/dev/null; }
 
+# paplay -v reports 20 times a second which moment of the file is being heard.
+# Hand that to the splash, with the time it was true.
+follow() {
+  local line up
+  while IFS= read -r -d $'\r' line; do
+    [[ ${line} =~ Time:\ ([0-9]+\.[0-9]+)\ sec ]] || continue
+    [ "${BASH_REMATCH[1]}" = "0.000" ] && continue
+    read -r up _ < /proc/uptime
+    echo "${up} ${BASH_REMATCH[1]} ${1}" > ${RUN}/pos
+  done
+}
+play_music() { exec paplay -v --latency-msec=200 "${SOUNDS}/${1}.ogg" 2> >(follow ${1}); }
+
+# An update that did not work out: its screen is still up, so just the sound
+if [ -e ${RUN}/failed ]; then
+  play failed
+fi
+
+# After an update that did, the start ends with its own fanfare
+ENDING=ready
+[ -e ${RUN}/updated ] && ENDING=updated
+
+# The closing sound waits inside the sound server, ready to go at once
+pactl upload-sample "${SOUNDS}/${ENDING}.ogg" splash-end 2>/dev/null
+strike() { pactl play-sample splash-end 2>/dev/null || play ${ENDING}; }
+
 # logo: the notes for the logo animation, running on into the tune
 # music: the tune alone, for repeats and when the logo could not wait
 TRACK=logo
@@ -38,7 +64,7 @@ if [ -e ${RUN}/late ] || [ -e ${RUN}/stop ]; then TRACK=music; fi
 (
   trap 'kill ${P} 2>/dev/null; exit' TERM
   while :; do
-    play ${TRACK} &
+    play_music ${TRACK} &
     P=$!
     echo ${P} > ${RUN}/music
     wait ${P} || exit
@@ -46,19 +72,11 @@ if [ -e ${RUN}/late ] || [ -e ${RUN}/stop ]; then TRACK=music; fi
   done
 ) &
 MUSIC=$!
-sleep 0.1
-touch ${RUN}/cue
-
-# One line for every hop. Ends by itself when the splash does.
-# Hops from before the music are old news and are skipped.
-if [ -p ${RUN}/hops ]; then
-  {
-    while read -r -t 0.02 n; do :; done
-    while read -r n; do
-      play hop${n} &
-    done
-  } < ${RUN}/hops &
-fi
+# Only if there are no reports: a guess has to do
+(
+  sleep 2.5
+  [ -e ${RUN}/pos ] || touch ${RUN}/cue
+) &
 
 # Also covers the black moment between the splash and the menu
 i=0
@@ -68,7 +86,7 @@ until menu_up || [ ${i} -gt 900 ]; do
 done
 [ ${i} -gt 900 ] || sleep 0.8
 
-play ready &
+strike &
 READY=$!
 ID=$(pactl list sink-inputs 2>/dev/null | awk -v p="\"$(cat ${RUN}/music)\"" \
   '/^Sink Input #/ { id = substr($3, 2) } /application.process.id/ && $3 == p { print id; exit }')
@@ -80,4 +98,6 @@ if [ -n "${ID}" ]; then
 fi
 kill ${MUSIC} 2>/dev/null
 wait ${READY}
+sleep 8      # a cached sound rings on without us; then clear up
+pactl remove-sample splash-end 2>/dev/null
 exit 0

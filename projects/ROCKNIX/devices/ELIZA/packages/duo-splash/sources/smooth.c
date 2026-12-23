@@ -351,7 +351,7 @@ static void place_ember(Scene *s, const Clock *c)
 {
     if (!glow_lut[0])
         for (int i = 0; i < REACH * 4; i++) glow_lut[i] = ember_glow(i / 4.0f) * (1 - i / 4.0f / REACH);
-    float f = hop(&s->hop, c, s->stops, 0.55f);
+    float f = hop(&s->hop, c, s->stops, 0.55f, 60 / 72.0f / 2);
     int a = s->hop.from, b = s->hop.at;
     f = smooth(0, 1, f);
     s->ex = s->stopx[a] + (s->stopx[b] - s->stopx[a]) * f;
@@ -379,15 +379,15 @@ static void intro_top(Scene *s, float t, uint32_t low, uint8_t *dst, uint32_t st
 static void top(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
 {
     const uint32_t row = TOP_NW * 4;
-    if (c->load < 0) {
+    if (c->load < 0 && c->logo < SCENE_END) {
         intro_top(s, c->logo, dusk(c->t), dst, stride);
         return;
     }
-    if (!s->still[3]) {                     /* first loading frame */
+    if (!s->still[3]) {                     /* the logo is through: keep the picture */
         intro_top(s, SCENE_END + 9, 0, s->still, row);
         s->still[3] = 1;                    /* unused fourth channel */
     }
-    place_ember(s, c);
+    if (c->load >= 0) place_ember(s, c);    /* only the update screen has it */
     /* a wave of light runs through the word on the first beat of the music */
     float wave = c->cue >= 0 && c->cue < 1.6f ? 250 + c->cue * 1300 : -9999;
     for (int ny = 0; ny < TOP_NH; ny++) {
@@ -398,6 +398,7 @@ static void top(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
         if (k < 2) memcpy(o, was, row);
         else for (uint32_t i = 0; i < row; i++) o[i] = sat8(was[i] + (was[i] * k >> 8));
     }
+    if (c->load < 0) return;
     for (int lx = (int)s->ex - REACH; lx < s->ex + REACH; lx++) {
         if (lx < 0 || lx >= TW) continue;
         size_t ny = TW - 1 - lx;
@@ -454,14 +455,14 @@ static void mirror_ember(Scene *s)
 static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
 {
     float t = c->t;
-    if (c->load < 0) mirror(s, c->logo, dusk(t), s->mix);
+    if (c->load < 0 && c->logo < SCENE_END) mirror(s, c->logo, dusk(t), s->mix);
     else {
         if (!s->calm[3]) {                  /* first loading frame */
             mirror(s, SCENE_END + 9, 0, s->calm);
             s->calm[3] = 1;                 /* unused fourth channel */
         }
         memcpy(s->mix, s->calm, BOT_W * BOT_H * 8);
-        mirror_ember(s);
+        if (c->load >= 0) mirror_ember(s);
     }
 
     /* The water starts restless and calms down to an easy swell */
@@ -473,7 +474,7 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
 
     /* the update screen writes on darker water */
     float dark = splash_update ? smooth(0.3f, 1.4f, t) : 0;
-    if (splash_update) cap = 0;
+    if (splash_update || splash_note) cap = 0;
 
     for (int y = 0; y < BOT_H; y++) {
         uint32_t dim = (uint32_t)(256 * (1 - dark * (0.3f + 0.6f * smooth(60, 330, y))));
@@ -506,6 +507,7 @@ static void bottom(Scene *s, const Clock *c, uint8_t *dst, uint32_t stride)
         }
     }
     if (splash_update) sans_screen(splash_update, t, dst, stride);
+    else if (splash_note) sans_note(splash_note, t, dst, stride);
 }
 
 const Style style_smooth = { "smooth", 20, create, top, bottom, destroy };

@@ -8,7 +8,7 @@
  * hence real page flips instead of drawing into the visible buffer.
  *
  * The caller gets its prompt back at once. A child plays the intro, then the
- * loading scene for as long as the boot takes. Just before the compositor
+ * finished picture for as long as the boot takes. Just before the compositor
  * starts, kwin.service runs handover.sh, which creates
  * /run/rocknix-splash/stop: the child then gives up DRM master, answers with
  * "free", and keeps its last frame up until the compositor replaces it.
@@ -16,9 +16,13 @@
  * Sound cannot start before the main system runs, and the logo should not
  * come without its music. So the scene opens without the logo. sound.sh reads
  * the style from "sound" and creates "cue" when the music starts, and the logo
- * follows it. If that takes too long the logo comes in silence, and "late"
- * tells sound.sh to skip the logo's part of the music. Every hop goes there
- * as a line through the pipe "hops".
+ * follows it. "pos" then says over and over which second of which track is
+ * coming out of the speakers right now; the picture keeps to that and not to
+ * its own clock, because nobody can say how long audio takes to get going in
+ * the middle of a boot. If that takes too long the logo comes in silence, and "late"
+ * tells sound.sh to skip the logo's part of the music. An update that
+ * went well or badly has its own sound ("updated", "failed"), also from there:
+ * nothing touches the audio hardware while the system is being written.
  *
  * With an update waiting, the same scene becomes the update screen: see
  * update.c for where it gets its facts. If anything about it goes wrong it
@@ -54,7 +58,6 @@
 #define HOLD_MAX_FIRST 240      /* the first start also sets up the storage */
 #define SOUND_WAIT 9.0f         /* s; the logo waits this long for the music */
 #define SYSTEM_CFG "/storage/.config/system/configs/system.cfg"
-#define LAST_TIME  "/storage/.cache/rocknix-splash.time"
 
 #ifndef DEFAULT_STYLE
 #define DEFAULT_STYLE "retro"
@@ -70,6 +73,7 @@ typedef struct {
 
 static Panel panel[2] = { { .w = TOP_NW, .h = TOP_NH }, { .w = BOT_W, .h = BOT_H } };
 int splash_hops;
+const char *splash_note;
 static const Style *style;
 static uint8_t *bottom;         /* cached copy; panel memory is slow to read */
 static uint8_t *spare;          /* stands in for a missing top panel */
@@ -268,39 +272,97 @@ static int update_waiting(void)
     return !access("/storage/.update/SYSTEM", F_OK) && !access("/storage/.update/KERNEL", F_OK);
 }
 
-/* rocknix.splash.style and .sound from the settings menu */
-static const Style *pick_style(int *sound)
+/* rocknix.splash.style, .random (the styles random picks from) and .sound from
+ * the settings menu */
+static const Style *pick_style(int *sound, int *sync)
 {
-    static const Style *const all[] = { &style_retro, &style_8bit, &style_smooth, &style_plain };
-    char want[32] = DEFAULT_STYLE, line[512];
+    enum { LOUD = 9, ALL = 11 };    /* the two quiet ones come last */
+    static const Style *const all[ALL] = { &style_retro, &style_8bit, &style_smooth, &style_adventure, &style_mecha,
+        &style_shonen, &style_magical, &style_ninja, &style_voxel, &style_plain, &style_classic };
+    char want[32] = DEFAULT_STYLE, line[512], picks[256] = "";
     *sound = 1;
     FILE *f = fopen(SYSTEM_CFG, "r");
     if (f) {
         while (fgets(line, sizeof(line), f)) {
             sscanf(line, "rocknix.splash.style=%31[a-z0-9]", want);
+            sscanf(line, "rocknix.splash.random=%255[a-z0-9,]", picks);
             sscanf(line, "rocknix.splash.sound=%d", sound);
+            sscanf(line, "rocknix.splash.sync=%d", sync);
         }
         fclose(f);
     }
     if (!strcmp(want, "random")) {
         unsigned char n = 0;
         if (getrandom(&n, 1, GRND_NONBLOCK) != 1) n = (unsigned char)(time(NULL) ^ getpid());
-        return all[n % 3];      /* the plain one is not a surprise */
+        const Style *from[ALL];
+        int k = 0;
+        for (char *save, *t = strtok_r(picks, ",", &save); t; t = strtok_r(NULL, ",", &save))
+            for (int i = 0; i < ALL && k < ALL; i++) if (!strcmp(t, all[i]->name)) from[k++] = all[i];
+        return k ? from[n % k] : all[n % LOUD];
     }
-    for (int i = 0; i < 4; i++) if (!strcmp(want, all[i]->name)) return all[i];
+    for (int i = 0; i < ALL; i++) if (!strcmp(want, all[i]->name)) return all[i];
     return all[0];
 }
 
-/* Seconds the loading part took last time */
-static float last_time(int first)
+/* Where the music is. up and at come from sound.sh: at "up" seconds after
+ * power-on, second "at" of the track was heard. */
+typedef struct {
+    double start[12];           /* when the track began, by the last reports */
+    double last_up;
+    int n, tune;                /* tune: the track has no logo part */
+} Music;
+
+static double uptime(void)
 {
-    float s = 0;
-    FILE *f = fopen(LAST_TIME, "r");
-    if (f) {
-        if (fscanf(f, "%f", &s) != 1) s = 0;
-        fclose(f);
-    }
-    return s >= 1 && s <= 120 ? s : first ? 30 : 12;
+    struct timespec t;
+    clock_gettime(CLOCK_BOOTTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void listen(Music *m, int run)
+{
+    char buf[64] = "", track[8] = "";
+    double up, at;
+    int fd = openat(run, "pos", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    /* half-written reports have no line end */
+    if (n < 5 || buf[n - 1] != '\n' || sscanf(buf, "%lf %lf %7s", &up, &at, track) != 3 || up == m->last_up) return;
+    m->last_up = up;
+    int tune = !strcmp(track, "music");
+    if (tune != m->tune || (m->n && up - at > m->start[(m->n - 1) % 12] + 5)) m->n = 0;   /* another track */
+    m->tune = tune;
+    m->start[m->n++ % 12] = up - at;
+}
+
+/* Second of the track that is heard now. A report can only be late, never
+ * early, so the earliest of the last half second is the true one. */
+static float heard_at(const Music *m, int sync)
+{
+    double s = m->start[0];
+    for (int i = 1; i < m->n && i < 12; i++) if (m->start[i] < s) s = m->start[i];
+    return (float)(uptime() - s - sync / 1000.0);
+}
+
+/* init leaves this behind after an update; autostart takes it away */
+static int just_updated(void)
+{
+    char hint[8] = "";
+    FILE *f = fopen("/storage/.boot.hint", "r");
+    if (!f) return 0;
+    if (!fgets(hint, sizeof(hint), f)) hint[0] = 0;
+    fclose(f);
+    return !strncmp(hint, "UPDATE", 6);
+}
+
+/* Leaves word for sound.sh, which runs when there is a system to run it */
+static void tell_sound(int run, const char *name, const char *what)
+{
+    int f = openat(run, name, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    if (f < 0) return;
+    dprintf(f, "%s\n", what);
+    close(f);
 }
 
 /* Safety net in case the handover script is not there: never keep the
@@ -328,12 +390,11 @@ static int compositor_starting(int proc)
 }
 
 /* Hand the display over without a gap */
-static void let_go(int fd, int run, float took)
+static void let_go(int fd, int run)
 {
     xioctl(fd, DRM_IOCTL_DROP_MASTER, NULL);
     int f = openat(run, "free.tmp", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
     if (f >= 0) {
-        if (took > 0) dprintf(f, "%.1f\n", took);
         close(f);
         renameat(run, "free.tmp", run, "free");
     }
@@ -341,7 +402,7 @@ static void let_go(int fd, int run, float took)
 
 /* Runs until init restarts the device. After a failure the system starts
  * normally, and then this ends like the boot splash does. */
-static int run_update(int fd, int run, int proc, Scene *s)
+static int run_update(int fd, int run, int proc, Scene *s, int sound)
 {
     Clock c = { 0, 0, -1, -1 };
     float looked = 0;
@@ -351,6 +412,11 @@ static int run_update(int fd, int run, int proc, Scene *s)
         c.t = c.logo = now();
         if (update_poll(c.t)) return 1;
         const Update *u = splash_update;
+        if (sound && u->state == UP_FAIL) {     /* heard if the system starts now */
+            tell_sound(run, "failed", "");
+            tell_sound(run, "sound", style->name);
+            sound = 0;
+        }
         c.load = c.logo < SCENE_END ? -1 : u->pct;
         /* the word lights up once more when all is well */
         c.cue = u->state == UP_DONE && c.load >= 0 ? c.t - u->since : -1;
@@ -364,7 +430,7 @@ static int run_update(int fd, int run, int proc, Scene *s)
         float left = c.t + 1.0f / style->load_fps - now();
         if (left > 0) usleep((useconds_t)(1e6f * left));
     }
-    let_go(fd, run, 0);
+    let_go(fd, run);
     for (float end = now() + 30; now() < end && still_ours(fd);) usleep(100000);
     return 0;
 }
@@ -376,13 +442,15 @@ int main(void)
     /* nobody to tell us how it goes */
     if (update && access("/run/rocknix-splash/update", F_OK)) return 0;
 
-    int first = access("/storage/.configured", F_OK) != 0 || access("/storage/.please_resize_me", F_OK) == 0;
+    int sound, sync = 0;
+    style = pick_style(&sound, &sync);
+    if (style == &style_plain || style == &style_classic) sound = 0;
+    int first = 0;
+    if (!update) {
+        first = access("/storage/.configured", F_OK) != 0 || access("/storage/.please_resize_me", F_OK) == 0;
+        if (just_updated()) splash_note = "Update complete";
+    }
     int hold = first ? HOLD_MAX_FIRST : HOLD_MAX;
-    float expect = last_time(first);
-    int sound;
-    style = pick_style(&sound);
-    if (style == &style_plain || update) sound = 0;
-    if (update) first = 0;
 
     int fd = open_card();
     if (fd < 0) {
@@ -419,23 +487,24 @@ int main(void)
     /* tells the handover script that there is somebody to wait for */
     int on = openat(run, "on", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
     if (on >= 0) close(on);
-    if (update) return run_update(fd, run, proc, s);
-    int hops = -1;
+    if (update) return run_update(fd, run, proc, s, sound);
     if (sound) {
-        /* open both ways, so that neither side ever waits for the other */
-        if (!mkfifoat(run, "hops", 0644)) hops = openat(run, "hops", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        int f = openat(run, "sound", O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-        if (f >= 0) { dprintf(f, "%s\n", style->name); close(f); }
+        if (splash_note) tell_sound(run, "updated", "");
+        tell_sound(run, "sound", style->name);
     }
 
     Clock c = { 0, -1, -1, -1 };
+    Music music = { .n = 0 };
     float looked = 0, cued = -1, logo_at = sound ? -1 : 0;
-    int asked = 0, late = 0, flips = 1, heard = 0;
+    int asked = 0, late = 0, flips = 1, calm = style == &style_classic;   /* a still picture */
     now();
     /* once the logo has begun, it may finish; the boot waits 3 s at most */
     while ((!asked || (asked == 1 && flips && c.logo >= 0 && c.logo < LOGO_DONE)) && now() < hold) {
         if (flips) {
+            float before = c.t;
             c.t = now();
+            if (sound) listen(&music, run);
+            if (music.n && cued < 0) cued = c.t;
             if (sound && cued < 0 && !faccessat(run, "cue", F_OK, 0)) cued = c.t;
             if (logo_at < 0 && cued >= 0) logo_at = c.t;
             else if (logo_at < 0 && c.t > SOUND_WAIT) {
@@ -444,30 +513,39 @@ int main(void)
                 logo_at = c.t;
                 late = 1;
             }
-            c.logo = logo_at < 0 ? -1 : c.t - logo_at;
-            /* the tune proper starts when the logo is through */
-            c.cue = cued < 0 ? -1 : late ? c.t - cued : c.logo - SCENE_END;
-            if (c.logo >= SCENE_END) {
-                if (c.load < 0 && nice(10) == -1) { /* fine either way */ }
-                float x = (c.logo - SCENE_END) / expect;
-                /* slows down near the end instead of claiming to be done */
-                c.load = x < 0.85f ? x : 0.85f + 0.14f * (x - 0.85f) / (x - 0.85f + 0.3f);
+            if (logo_at < 0) c.logo = -1;
+            else if (!music.n || music.tune || late) c.logo = c.t - logo_at;
+            else {
+                /* go a little faster or slower until picture and music meet */
+                float want = heard_at(&music, sync), off;
+                if (c.logo < 0) c.logo = want > 0 ? want : 0;
+                else c.logo += c.t - before;
+                off = want - c.logo;
+                float most = 0.6f * (c.t - before);
+                if (off > 1) c.logo = want;
+                else c.logo += off > most ? most : off < -most ? -most : off;
+                logo_at = c.t - c.logo;
             }
+            /* the tune proper starts when the logo is through */
+            c.cue = cued < 0 ? -1 : music.n && (late || music.tune) ? heard_at(&music, sync) :
+                late ? c.t - cued : c.logo - SCENE_END;
+#ifdef SPLASH_TRACE
+            trace(&c);
+#endif
+            /* the logo is through: the picture stays, the boot gets the CPU */
+            if (c.logo >= SCENE_END && !calm) calm = nice(10) != -2;
             draw(s, &c);
-            /* five notes, taken in turn */
-            if (splash_hops != heard && hops >= 0) dprintf(hops, "%d\n", heard % 5 + 1);
-            heard = splash_hops;
             if (flip(fd)) {             /* no flips here: one still picture */
                 flips = 0;
                 c.t = c.logo = SCENE_END - 0.01f;
-                c.load = c.cue = -1;
+                c.cue = -1;
                 draw(s, &c);
                 for (int k = 0; k < 2; k++)
                     if (panel[k].conn) show(fd, &panel[k], panel[k].back);
             }
         }
         /* wait for the next frame, or for the end of the boot */
-        float next = !flips ? now() + 0.05f : c.load < 0 ? 0 : c.t + 1.0f / style->load_fps;
+        float next = !flips ? now() + 0.05f : !calm ? 0 : c.t + 1.0f / style->load_fps;
         for (;;) {
             if (!asked) asked = !faccessat(run, "stop", F_OK, 0);
             if (asked != 2 && now() - looked > 0.1f) {
@@ -487,7 +565,7 @@ int main(void)
         flip(fd);
     }
 
-    let_go(fd, run, c.logo > SCENE_END + 1 ? c.logo - SCENE_END : 1);
+    let_go(fd, run);
     style->destroy(s);
     free(bottom);
     free(spare);
